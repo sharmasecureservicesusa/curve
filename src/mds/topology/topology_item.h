@@ -104,7 +104,8 @@ class LogicalPool {
           initialScatterWidth_(0),
           createTime_(0),
           status_(AllocateStatus::ALLOW),
-          avaliable_(false) {}
+          avaliable_(false),
+          scanEnable_(true) {}
     LogicalPool(PoolIdType id,
                 const std::string &name,
                 PoolIdType phyPoolId,
@@ -112,7 +113,8 @@ class LogicalPool {
                 const RedundanceAndPlaceMentPolicy &rap,
                 const UserPolicy &policy,
                 uint64_t createTime,
-                bool avaliable)
+                bool avaliable,
+                bool scanEnable)
         : id_(id),
           name_(name),
           physicalPoolId_(phyPoolId),
@@ -122,7 +124,8 @@ class LogicalPool {
           initialScatterWidth_(0),
           createTime_(createTime),
           status_(AllocateStatus::ALLOW),
-          avaliable_(avaliable) {}
+          avaliable_(avaliable),
+          scanEnable_(scanEnable) {}
 
     PoolIdType GetId() const {
         return id_;
@@ -200,6 +203,14 @@ class LogicalPool {
 
     bool ParseFromString(const std::string &value);
 
+    void SetScanEnable(bool scanEnable) {
+        scanEnable_ = scanEnable;
+    }
+
+    bool ScanEnable() const {
+        return scanEnable_;
+    }
+
  private:
     PoolIdType id_;
 
@@ -216,6 +227,62 @@ class LogicalPool {
     uint64_t createTime_;
     AllocateStatus status_;
     bool avaliable_;
+    bool scanEnable_;
+};
+
+class Poolset {
+ public:
+    Poolset() : id_(UNINTIALIZE_ID) {}
+
+    Poolset(PoolsetIdType id,
+            const std::string& name,
+            const std::string& type,
+            const std::string& desc)
+        : id_(id), name_(name), type_(type), desc_(desc) {}
+
+    PoolsetIdType GetId() const {
+        return id_;
+    }
+
+    std::string GetName() const {
+        return name_;
+    }
+
+    std::string GetType() const {
+        return type_;
+    }
+
+    void SetDesc(const std::string &desc) {
+        desc_ = desc;
+    }
+
+    std::string GetDesc() const {
+        return desc_;
+    }
+
+    void AddPhysicalPool(PhysicalPoolIdType id) {
+        physicalPoolList_.push_back(id);
+    }
+
+    void RemovePhysicalPool(PhysicalPoolIdType id) {
+        physicalPoolList_.remove(id);
+    }
+
+    const std::list<PhysicalPoolIdType>& GetPhysicalPoolList() const {
+        return physicalPoolList_;
+    }
+
+    bool SerializeToString(std::string *value) const;
+
+    bool ParseFromString(const std::string &value);
+
+ private:
+    PoolsetIdType id_;
+    std::string name_;
+    std::string type_;
+    std::string desc_;
+
+    std::list<PhysicalPoolIdType> physicalPoolList_;
 };
 
 class PhysicalPool {
@@ -223,13 +290,16 @@ class PhysicalPool {
     PhysicalPool()
         : id_(UNINTIALIZE_ID),
           name_(""),
+          poolsetId_(UNINTIALIZE_ID),
           desc_(""),
           diskCapacity_(0) {}
     PhysicalPool(PoolIdType id,
                  const std::string &name,
+                 const PoolsetIdType poolsetId,
                  const std::string &desc)
         : id_(id),
           name_(name),
+          poolsetId_(poolsetId),
           desc_(desc),
           diskCapacity_(0) {}
 
@@ -240,9 +310,18 @@ class PhysicalPool {
         return name_;
     }
 
+    PoolsetIdType GetPoolsetId() const {
+        return poolsetId_;
+    }
+
+    void SetPoolsetId(PoolsetIdType id) {
+        poolsetId_ = id;
+    }
+
     void SetDesc(const std::string &desc) {
         desc_ = desc;
     }
+
     std::string GetDesc() const {
         return desc_;
     }
@@ -271,6 +350,7 @@ class PhysicalPool {
  private:
     PoolIdType id_;
     std::string name_;
+    PoolsetIdType poolsetId_;
     std::string desc_;
 
     // logical total capacity
@@ -486,7 +566,8 @@ class ChunkServer {
                 const std::string &diskPath,
                 ChunkServerStatus status = READWRITE,
                 OnlineState onlineState = OnlineState::OFFLINE,
-                const std::string &externalHostIp = "")
+                const std::string &externalHostIp = "",
+                std::string version = "")
         : id_(id),
           token_(token),
           diskType_(diskType),
@@ -498,6 +579,7 @@ class ChunkServer {
           startUpTime_(0),
           status_(status),
           onlineState_(onlineState),
+          version_(std::move(version)),
           dirty_(false) {}
 
     ChunkServer(const ChunkServer& v) :
@@ -512,6 +594,7 @@ class ChunkServer {
         status_(v.status_),
         onlineState_(v.onlineState_),
         state_(v.state_),
+        version_(v.version_),
         dirty_(v.dirty_) {}
 
     ChunkServer& operator= (const ChunkServer& v) {
@@ -531,6 +614,7 @@ class ChunkServer {
         onlineState_ = v.onlineState_;
         state_ = v.state_;
         dirty_ = v.dirty_;
+        version_ = v.version_;
         return *this;
     }
 
@@ -616,6 +700,8 @@ class ChunkServer {
         dirty_ = dirty;
     }
 
+    void SetVersion(const std::string &version) { version_ = version; }
+
     ::curve::common::RWLock& GetRWLockRef() const {
         return mutex_;
     }
@@ -623,6 +709,8 @@ class ChunkServer {
     bool SerializeToString(std::string *value) const;
 
     bool ParseFromString(const std::string &value);
+
+    void ToChunkServerInfo(ChunkServerInfo *csinfo) const;
 
  private:
     ChunkServerIdType id_;
@@ -643,6 +731,8 @@ class ChunkServer {
     OnlineState onlineState_;  // 0:online、1: offline
 
     ChunkServerState state_;
+
+    std::string version_;  // chunk server version
 
     /**
      * @brief to mark whether data is dirty, for writing to storage regularly
@@ -671,6 +761,11 @@ class CopySetInfo {
         epoch_(0),
         hasCandidate_(false),
         candidate_(UNINTIALIZE_ID),
+        scaning_(false),
+        hasScaning_(false),
+        lastScanSec_(0),
+        hasLastScanSec_(false),
+        lastScanConsistent_(true),
         dirty_(false),
         available_(true) {}
 
@@ -682,6 +777,11 @@ class CopySetInfo {
         epoch_(0),
         hasCandidate_(false),
         candidate_(UNINTIALIZE_ID),
+        scaning_(false),
+        hasScaning_(false),
+        lastScanSec_(0),
+        hasLastScanSec_(false),
+        lastScanConsistent_(true),
         dirty_(false),
         available_(true) {}
 
@@ -693,6 +793,11 @@ class CopySetInfo {
         peers_(v.peers_),
         hasCandidate_(v.hasCandidate_),
         candidate_(v.candidate_),
+        scaning_(v.scaning_),
+        hasScaning_(v.hasScaning_),
+        lastScanSec_(v.lastScanSec_),
+        hasLastScanSec_(v.hasLastScanSec_),
+        lastScanConsistent_(v.lastScanConsistent_),
         dirty_(v.dirty_),
         available_(v.available_) {}
 
@@ -707,6 +812,11 @@ class CopySetInfo {
         peers_ = v.peers_;
         hasCandidate_ = v.hasCandidate_;
         candidate_ = v.candidate_;
+        scaning_ = v.scaning_;
+        hasScaning_ = v.hasScaning_;
+        lastScanSec_ = v.lastScanSec_;
+        hasLastScanSec_ = v.hasLastScanSec_;
+        lastScanConsistent_ = v.lastScanConsistent_;
         dirty_ = v.dirty_;
         available_ = v.available_;
         return *this;
@@ -773,6 +883,40 @@ class CopySetInfo {
         }
     }
 
+    void SetScaning(bool scaning) {
+        scaning_ = scaning;
+        hasScaning_ = true;
+    }
+
+    bool GetScaning() const {
+        return scaning_;
+    }
+
+    bool IsLatestScaning(bool scaning) const {
+        return hasScaning_ && scaning_ != scaning;
+    }
+
+    void SetLastScanSec(LastScanSecType lastScanSec) {
+        lastScanSec_ = lastScanSec;
+        hasLastScanSec_ = true;
+    }
+
+    bool IsLatestLastScanSec(LastScanSecType lastScanSec) const {
+        return hasLastScanSec_ && lastScanSec_ > lastScanSec;
+    }
+
+    LastScanSecType GetLastScanSec() const {
+        return lastScanSec_;
+    }
+
+    void SetLastScanConsistent(bool lastScanConsistent) {
+        lastScanConsistent_ = lastScanConsistent;
+    }
+
+    bool GetLastScanConsistent() const {
+        return lastScanConsistent_;
+    }
+
     void ClearCandidate() {
         hasCandidate_ = false;
     }
@@ -809,6 +953,21 @@ class CopySetInfo {
     std::set<ChunkServerIdType> peers_;
     bool hasCandidate_;
     ChunkServerIdType candidate_;
+
+    // whether the current copyset is on scaning
+    bool scaning_;
+
+    // whether the scaning_ has been set
+    bool hasScaning_;
+
+    // timestamp for last success scan (seconds)
+    LastScanSecType lastScanSec_;
+
+    // whether the lastScanSec_ has been set
+    bool hasLastScanSec_;
+
+    // whether the data of copies is consistent for last scan
+    bool lastScanConsistent_;
 
     /**
      * @brief to mark whether data is dirty, for writing to storage regularly

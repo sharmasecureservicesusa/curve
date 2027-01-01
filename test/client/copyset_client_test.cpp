@@ -30,14 +30,14 @@
 #include <chrono>   // NOLINT
 
 #include "src/client/copyset_client.h"
-#include "test/client/mock_meta_cache.h"
+#include "test/client/mock/mock_meta_cache.h"
 #include "src/common/concurrent/count_down_event.h"
-#include "test/client/mock_chunkservice.h"
-#include "test/client/mock_request_context.h"
+#include "test/client/mock/mock_chunkservice.h"
+#include "test/client/mock/mock_request_context.h"
 #include "src/client/chunk_closure.h"
 #include "src/common/timeutility.h"
 #include "test/client/fake/fakeChunkserver.h"
-#include "test/client/mock_request_scheduler.h"
+#include "test/client/mock/mock_request_scheduler.h"
 #include "src/client/request_closure.h"
 #include "src/client/metacache.h"
 
@@ -178,7 +178,6 @@ TEST_F(CopysetClientTest, normal_test) {
     ioSenderOpt.failRequestOpt.chunkserverRPCTimeoutMS = 5000;
     ioSenderOpt.failRequestOpt.chunkserverOPMaxRetry = 3;
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 500;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     CopysetClient copysetClient;
     MockMetaCache mockMetaCache;
@@ -190,6 +189,8 @@ TEST_F(CopysetClientTest, normal_test) {
     LogicPoolID logicPoolId = 1;
     CopysetID copysetId = 100001;
     ChunkID chunkId = 1;
+    uint64_t fileId = 1;
+    uint64_t epoch = 1;
     uint64_t sn = 1;
     size_t len = 8;
     char buff1[8 + 1];
@@ -239,7 +240,7 @@ TEST_F(CopysetClientTest, normal_test) {
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(1)
             .WillOnce(DoAll(SetArgPointee<2>(response),
                             Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
@@ -271,7 +272,7 @@ TEST_F(CopysetClientTest, normal_test) {
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(1)
             .WillOnce(DoAll(SetArgPointee<2>(response),
                             Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
@@ -304,7 +305,7 @@ TEST_F(CopysetClientTest, normal_test) {
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(1)
             .WillOnce(DoAll(SetArgPointee<2>(response),
                             Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
@@ -339,7 +340,7 @@ TEST_F(CopysetClientTest, normal_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
                   reqDone->GetErrorCode());
@@ -371,7 +372,7 @@ TEST_F(CopysetClientTest, normal_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
                   reqDone->GetErrorCode());
@@ -404,7 +405,7 @@ TEST_F(CopysetClientTest, normal_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
                   reqDone->GetErrorCode());
@@ -426,7 +427,6 @@ TEST_F(CopysetClientTest, write_error_test) {
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 5000;
     ioSenderOpt.failRequestOpt.chunkserverMaxRPCTimeoutMS = 3500;
     ioSenderOpt.failRequestOpt.chunkserverMaxRetrySleepIntervalUS = 3500000;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     RequestScheduleOption reqopt;
     reqopt.ioSenderOpt = ioSenderOpt;
@@ -443,6 +443,8 @@ TEST_F(CopysetClientTest, write_error_test) {
     LogicPoolID logicPoolId = 1;
     CopysetID copysetId = 100001;
     ChunkID chunkId = 1;
+    uint64_t fileId = 1;
+    uint64_t epoch = 1;
     size_t len = 8;
     char buff1[8 + 1];
     char buff2[8 + 1];
@@ -489,7 +491,7 @@ TEST_F(CopysetClientTest, write_error_test) {
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(1)
             .WillOnce(DoAll(SetArgPointee<2>(response),
                             Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_INVALID_REQUEST,
@@ -521,7 +523,7 @@ TEST_F(CopysetClientTest, write_error_test) {
                                   Return(0)));
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(3)
             .WillRepeatedly(Invoke(WriteChunkFunc));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_NE(0, reqDone->GetErrorCode());
@@ -560,7 +562,7 @@ TEST_F(CopysetClientTest, write_error_test) {
                                   Return(0)));
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(3)
             .WillRepeatedly(Invoke(WriteChunkFunc));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_NE(0, reqDone->GetErrorCode());
@@ -604,7 +606,7 @@ TEST_F(CopysetClientTest, write_error_test) {
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(3)
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                                   Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_OVERLOAD,
@@ -641,7 +643,7 @@ TEST_F(CopysetClientTest, write_error_test) {
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(3)
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                                   Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_FAILURE_UNKNOWN,
@@ -679,7 +681,7 @@ TEST_F(CopysetClientTest, write_error_test) {
                             Invoke(WriteChunkFunc)))
             .WillOnce(DoAll(SetArgPointee<2>(response2),
                             Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
@@ -718,7 +720,7 @@ TEST_F(CopysetClientTest, write_error_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response2),
                             Invoke(WriteChunkFunc)));
 
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
@@ -758,7 +760,7 @@ TEST_F(CopysetClientTest, write_error_test) {
                             Invoke(WriteChunkFunc)))
             .WillOnce(DoAll(SetArgPointee<2>(response2),
                             Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
@@ -795,7 +797,7 @@ TEST_F(CopysetClientTest, write_error_test) {
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                             Invoke(WriteChunkFunc)));
         auto startTimeUs = curve::common::TimeUtility::GetTimeofDayUs();
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         auto elpased = curve::common::TimeUtility::GetTimeofDayUs()
@@ -834,7 +836,7 @@ TEST_F(CopysetClientTest, write_error_test) {
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(3)
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                             Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_COPYSET_NOTEXIST,
@@ -871,12 +873,44 @@ TEST_F(CopysetClientTest, write_error_test) {
                             Invoke(WriteChunkFunc)))
             .WillOnce(DoAll(SetArgPointee<2>(response2),
                             Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
                   reqDone->GetErrorCode());
     }
+    // epoch too old
+    {
+        RequestContext *reqCtx = new FakeRequestContext();
+        reqCtx->optype_ = OpType::WRITE;
+        reqCtx->idinfo_ = ChunkIDInfo(chunkId, logicPoolId, copysetId);
+
+        reqCtx->writeData_ = iobuf;
+        reqCtx->offset_ = 0;
+        reqCtx->rawlength_ = len;
+
+        curve::common::CountDownEvent cond(1);
+        RequestClosure *reqDone = new FakeRequestClosure(&cond, reqCtx);
+        reqDone->SetFileMetric(&fm);
+        reqDone->SetIOTracker(&iot);
+
+        reqCtx->done_ = reqDone;
+        ChunkResponse response;
+        response.set_status(CHUNK_OP_STATUS::CHUNK_OP_STATUS_EPOCH_TOO_OLD);
+        EXPECT_CALL(mockMetaCache, GetLeader(_, _, _, _, _, _))
+            .Times(AtLeast(1)).WillOnce(DoAll(SetArgPointee<2>(leaderId),
+                                              SetArgPointee<3>(leaderAddr),
+                                              Return(0)));
+        EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(1)
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(WriteChunkFunc)));
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
+                                 iobuf, offset, len, {}, reqDone);
+        cond.Wait();
+        ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_EPOCH_TOO_OLD,
+                 reqDone->GetErrorCode());
+    }
+
     scheduler.Fini();
 }
 
@@ -895,7 +929,6 @@ TEST_F(CopysetClientTest, write_failed_test) {
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 5000;
     ioSenderOpt.failRequestOpt.chunkserverMaxRPCTimeoutMS = 1000;
     ioSenderOpt.failRequestOpt.chunkserverMaxRetrySleepIntervalUS = 100000;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     RequestScheduleOption reqopt;
     reqopt.ioSenderOpt = ioSenderOpt;
@@ -912,6 +945,8 @@ TEST_F(CopysetClientTest, write_failed_test) {
     LogicPoolID logicPoolId = 1;
     CopysetID copysetId = 100001;
     ChunkID chunkId = 1;
+    uint64_t fileId = 1;
+    uint64_t epoch = 1;
     size_t len = 8;
     char buff1[8 + 1];
     char buff2[8 + 1];
@@ -960,7 +995,7 @@ TEST_F(CopysetClientTest, write_failed_test) {
                                   Return(0)));
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(50)
             .WillRepeatedly(Invoke(WriteChunkFunc));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_NE(0, reqDone->GetErrorCode());
@@ -1003,7 +1038,7 @@ TEST_F(CopysetClientTest, write_failed_test) {
         EXPECT_CALL(mockChunkService, WriteChunk(_, _, _, _)).Times(50)
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                                   Invoke(WriteChunkFunc)));
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0,
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
                                  iobuf, offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_OVERLOAD,
@@ -1033,7 +1068,6 @@ TEST_F(CopysetClientTest, read_failed_test) {
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 5000;
     ioSenderOpt.failRequestOpt.chunkserverMaxRPCTimeoutMS = 1000;
     ioSenderOpt.failRequestOpt.chunkserverMaxRetrySleepIntervalUS = 100000;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     RequestScheduleOption reqopt;
     reqopt.ioSenderOpt = ioSenderOpt;
@@ -1099,7 +1133,7 @@ TEST_F(CopysetClientTest, read_failed_test) {
         EXPECT_CALL(mockChunkService, ReadChunk(_, _, _, _)).Times(50)
             .WillRepeatedly(Invoke(ReadChunkFunc));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_NE(0, reqDone->GetErrorCode());
 
@@ -1145,7 +1179,7 @@ TEST_F(CopysetClientTest, read_failed_test) {
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                                   Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_OVERLOAD,
                   reqDone->GetErrorCode());
@@ -1172,7 +1206,6 @@ TEST_F(CopysetClientTest, read_error_test) {
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 500;
     ioSenderOpt.failRequestOpt.chunkserverMaxRPCTimeoutMS = 3500;
     ioSenderOpt.failRequestOpt.chunkserverMaxRetrySleepIntervalUS = 3500000;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     RequestScheduleOption reqopt;
     reqopt.ioSenderOpt = ioSenderOpt;
@@ -1235,7 +1268,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_INVALID_REQUEST,
                   reqDone->GetErrorCode());
@@ -1266,7 +1299,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(0, reqDone->GetErrorCode());
     }
@@ -1298,7 +1331,7 @@ TEST_F(CopysetClientTest, read_error_test) {
         EXPECT_CALL(mockChunkService, ReadChunk(_, _, _, _)).Times(3)
             .WillRepeatedly(Invoke(ReadChunkFunc));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_NE(0, reqDone->GetErrorCode());
 
@@ -1338,7 +1371,7 @@ TEST_F(CopysetClientTest, read_error_test) {
         EXPECT_CALL(mockChunkService, ReadChunk(_, _, _, _)).Times(3)
             .WillRepeatedly(Invoke(ReadChunkFunc));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_NE(0, reqDone->GetErrorCode());
 
@@ -1383,7 +1416,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                                   Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_OVERLOAD,
                   reqDone->GetErrorCode());
@@ -1419,7 +1452,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                                   Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_FAILURE_UNKNOWN,
                   reqDone->GetErrorCode());
@@ -1457,7 +1490,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response2),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
                   reqDone->GetErrorCode());
@@ -1499,7 +1532,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response2),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
                   reqDone->GetErrorCode());
@@ -1541,7 +1574,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response2),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
                   reqDone->GetErrorCode());
@@ -1575,7 +1608,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_REDIRECTED,
                   reqDone->GetErrorCode());
@@ -1607,7 +1640,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillRepeatedly(DoAll(SetArgPointee<2>(response),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_COPYSET_NOTEXIST,
                   reqDone->GetErrorCode());
@@ -1650,7 +1683,7 @@ TEST_F(CopysetClientTest, read_error_test) {
             .WillOnce(DoAll(SetArgPointee<2>(response2),
                             Invoke(ReadChunkFunc)));
         copysetClient.ReadChunk(reqCtx->idinfo_, sn,
-                                offset, len, 0, {}, reqDone);
+                                offset, len, {}, reqDone);
         cond.Wait();
         ASSERT_EQ(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS,
                   reqDone->GetErrorCode());
@@ -1671,7 +1704,6 @@ TEST_F(CopysetClientTest, read_snapshot_error_test) {
     ioSenderOpt.failRequestOpt.chunkserverRPCTimeoutMS = 5000;
     ioSenderOpt.failRequestOpt.chunkserverOPMaxRetry = 3;
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 500;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     CopysetClient copysetClient;
     MockMetaCache mockMetaCache;
@@ -2096,7 +2128,6 @@ TEST_F(CopysetClientTest, delete_snapshot_error_test) {
     ioSenderOpt.failRequestOpt.chunkserverRPCTimeoutMS = 5000;
     ioSenderOpt.failRequestOpt.chunkserverOPMaxRetry = 3;
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 500;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     CopysetClient copysetClient;
     MockMetaCache mockMetaCache;
@@ -2480,7 +2511,6 @@ TEST_F(CopysetClientTest, create_s3_clone_error_test) {
     ioSenderOpt.failRequestOpt.chunkserverRPCTimeoutMS = 5000;
     ioSenderOpt.failRequestOpt.chunkserverOPMaxRetry = 3;
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 500;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     CopysetClient copysetClient;
     MockMetaCache mockMetaCache;
@@ -2849,7 +2879,6 @@ TEST_F(CopysetClientTest, recover_chunk_error_test) {
     ioSenderOpt.failRequestOpt.chunkserverRPCTimeoutMS = 5000;
     ioSenderOpt.failRequestOpt.chunkserverOPMaxRetry = 3;
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 500;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     CopysetClient copysetClient;
     MockMetaCache mockMetaCache;
@@ -3206,7 +3235,6 @@ TEST_F(CopysetClientTest, get_chunk_info_test) {
     ioSenderOpt.failRequestOpt.chunkserverRPCTimeoutMS = 5000;
     ioSenderOpt.failRequestOpt.chunkserverOPMaxRetry = 3;
     ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 500;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     CopysetClient copysetClient;
     MockMetaCache mockMetaCache;
@@ -3537,6 +3565,8 @@ TEST_F(CopysetClientTest, get_chunk_info_test) {
     }
 }
 
+namespace {
+
 bool gWriteSuccessFlag = false;
 
 void WriteCallBack(CurveAioContext* aioctx) {
@@ -3544,46 +3574,85 @@ void WriteCallBack(CurveAioContext* aioctx) {
     delete aioctx;
 }
 
+void PrepareOpenFile(FakeCurveFSService *service,
+                     OpenFileResponse *openresp,
+                     FakeReturn *fakeReturn) {
+    openresp->set_statuscode(curve::mds::StatusCode::kOK);
+    auto *session = openresp->mutable_protosession();
+    session->set_sessionid("xxx");
+    session->set_leasetime(10000);
+    session->set_createtime(10000);
+    session->set_sessionstatus(curve::mds::SessionStatus::kSessionOK);
+    auto *fileinfo = openresp->mutable_fileinfo();
+    fileinfo->set_id(1);
+    fileinfo->set_filename("filename");
+    fileinfo->set_parentid(0);
+    fileinfo->set_length(10ULL * 1024 * 1024 * 1024);
+    fileinfo->set_blocksize(4096);
+
+    *fakeReturn = FakeReturn(nullptr, static_cast<void *>(openresp));
+
+    service->SetOpenFile(fakeReturn);
+}
+
+}  // namespace
+
 TEST(ChunkServerBackwardTest, ChunkServerBackwardTest) {
+    const std::string endpoint = "127.0.0.1:9102";
+
     ClientConfig cc;
     const std::string& configPath = "./conf/client.conf";
     cc.Init(configPath.c_str());
     FileInstance fileinstance;
-    UserInfo_t userinfo;
+    UserInfo userinfo;
     userinfo.owner = "userinfo";
 
-    MDSClient mdsclient;
-    mdsclient.Initialize(cc.GetFileServiceOption().metaServerOpt);
-    ASSERT_TRUE(fileinstance.Initialize("/test", &mdsclient, userinfo,
-                                        cc.GetFileServiceOption()));
+    std::shared_ptr<MDSClient> mdsclient = std::make_shared<MDSClient>();
+
+    // set mds addr
+    auto mdsopts = cc.GetFileServiceOption().metaServerOpt;
+    mdsopts.rpcRetryOpt.addrs.clear();
+    mdsopts.rpcRetryOpt.addrs.push_back(endpoint);
+
+    ASSERT_EQ(LIBCURVE_ERROR::OK, mdsclient->Initialize(mdsopts));
+    ASSERT_TRUE(fileinstance.Initialize(
+        "/test", mdsclient, userinfo, OpenFlags{}, cc.GetFileServiceOption()));
 
     // create fake chunkserver service
     FakeChunkServerService fakechunkservice;
     // 设置cli服务
     CliServiceFake fakeCliservice;
 
+    FakeCurveFSService curvefsService;
+    OpenFileResponse openresp;
+    FakeReturn fakeReturn;
+
+    PrepareOpenFile(&curvefsService, &openresp, &fakeReturn);
+
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&fakechunkservice,
         brpc::SERVER_DOESNT_OWN_SERVICE)) << "Fail to add fakechunkservice";
     ASSERT_EQ(0, server.AddService(&fakeCliservice,
         brpc::SERVER_DOESNT_OWN_SERVICE)) << "Fail to add fakecliservice";
-    brpc::ServerOptions options;
-    options.idle_timeout_sec = -1;
-    ASSERT_EQ(0, server.Start("127.0.0.1:9102", &options))
-        << "Fail to start server add 127.0.0.1:9102";
+    ASSERT_EQ(
+        0, server.AddService(&curvefsService, brpc::SERVER_DOESNT_OWN_SERVICE))
+        << "Fail to add curvefsService";
+
+    ASSERT_EQ(0, server.Start(endpoint.c_str(), nullptr))
+        << "Fail to start server at " << endpoint;
 
     // fill metacache
-    curve::client::MetaCache* mc
-        = fileinstance.GetIOManager4File()->GetMetaCache();
+    curve::client::MetaCache* mc =
+        fileinstance.GetIOManager4File()->GetMetaCache();
     curve::client::ChunkIDInfo_t chunkinfo(1, 2, 3);
     mc->UpdateChunkInfoByIndex(0, chunkinfo);
-    curve::client::CopysetInfo cpinfo;
+    curve::client::CopysetInfo<ChunkServerID> cpinfo;
     curve::client::EndPoint ep;
     butil::str2endpoint("127.0.0.1", 9102, &ep);
 
     braft::PeerId pd(ep);
-    curve::client::ChunkServerAddr addr = curve::client::ChunkServerAddr(ep);
-    curve::client::CopysetPeerInfo peer(1, addr, addr);
+    curve::client::PeerAddr addr = curve::client::PeerAddr(ep);
+    curve::client::CopysetPeerInfo<ChunkServerID> peer(1, addr, addr);
     cpinfo.csinfos_.push_back(peer);
     mc->UpdateCopysetInfo(2, 3, cpinfo);
 
@@ -3598,6 +3667,8 @@ TEST(ChunkServerBackwardTest, ChunkServerBackwardTest) {
 
     const int kNewFileSn = 100;
     const int kOldFileSn = 30;
+
+    ASSERT_EQ(LIBCURVE_ERROR::OK, fileinstance.Open());
 
     // 设置文件版本号
     fileinstance.GetIOManager4File()->SetLatestFileSn(kNewFileSn);
@@ -3637,6 +3708,9 @@ TEST(ChunkServerBackwardTest, ChunkServerBackwardTest) {
 
     // 上次写请求成功
     ASSERT_EQ(true, gWriteSuccessFlag);
+
+    server.Stop(0);
+    server.Join();
 }
 
 TEST_F(CopysetClientTest, retry_rpc_sleep_test) {
@@ -3655,7 +3729,6 @@ TEST_F(CopysetClientTest, retry_rpc_sleep_test) {
         sleepUsBeforeRetry;
     ioSenderOpt.failRequestOpt.chunkserverMaxRPCTimeoutMS = 3500;
     ioSenderOpt.failRequestOpt.chunkserverMaxRetrySleepIntervalUS = 3500000;
-    ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
 
     RequestScheduleOption reqopt;
     reqopt.ioSenderOpt = ioSenderOpt;
@@ -3672,6 +3745,8 @@ TEST_F(CopysetClientTest, retry_rpc_sleep_test) {
     LogicPoolID logicPoolId = 1;
     CopysetID copysetId = 100001;
     ChunkID chunkId = 1;
+    uint64_t fileId = 1;
+    uint64_t epoch = 1;
     size_t len = 8;
     char buff1[8] = {0};
     butil::IOBuf iobuf;
@@ -3728,7 +3803,8 @@ TEST_F(CopysetClientTest, retry_rpc_sleep_test) {
                 DoAll(SetArgPointee<2>(response2), Invoke(WriteChunkFunc)));
 
         auto startUs = curve::common::TimeUtility::GetTimeofDayUs();
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0, iobuf, offset, len, {},
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
+                                 iobuf, offset, len, {},
                                  reqDone);
         cond.Wait();
         auto endUs = curve::common::TimeUtility::GetTimeofDayUs();
@@ -3777,7 +3853,8 @@ TEST_F(CopysetClientTest, retry_rpc_sleep_test) {
             .WillOnce(
                 DoAll(SetArgPointee<2>(response2), Invoke(WriteChunkFunc)));
         auto startUs = curve::common::TimeUtility::GetTimeofDayUs();
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0, iobuf, offset, len, {},
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
+                                 iobuf, offset, len, {},
                                  reqDone);
         cond.Wait();
         auto endUs = curve::common::TimeUtility::GetTimeofDayUs();
@@ -3825,7 +3902,8 @@ TEST_F(CopysetClientTest, retry_rpc_sleep_test) {
             .WillOnce(
                 DoAll(SetArgPointee<2>(response2), Invoke(WriteChunkFunc)));
         auto startUs = curve::common::TimeUtility::GetTimeofDayUs();
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0, iobuf, offset, len, {},
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
+                                 iobuf, offset, len, {},
                                  reqDone);
         cond.Wait();
         auto endUs = curve::common::TimeUtility::GetTimeofDayUs();
@@ -3871,7 +3949,8 @@ TEST_F(CopysetClientTest, retry_rpc_sleep_test) {
             .WillOnce(
                 DoAll(SetArgPointee<2>(response2), Invoke(WriteChunkFunc)));
         auto startUs = curve::common::TimeUtility::GetTimeofDayUs();
-        copysetClient.WriteChunk(reqCtx->idinfo_, 0, iobuf, offset, len, {},
+        copysetClient.WriteChunk(reqCtx->idinfo_, fileId, epoch, 0,
+                                 iobuf, offset, len, {},
                                  reqDone);
         cond.Wait();
         auto endUs = curve::common::TimeUtility::GetTimeofDayUs();
@@ -3917,7 +3996,7 @@ TEST(CopysetClientBasicTest, TestReScheduleWhenSessionNotValid) {
             .Times(1);
 
         TestRunnedRequestClosure closure;
-        copysetClient.ReadChunk({}, 0, 0, 0, 0, {}, &closure);
+        copysetClient.ReadChunk({}, 0, 0, 0, {}, &closure);
         ASSERT_FALSE(closure.IsRunned());
     }
 
@@ -3926,7 +4005,7 @@ TEST(CopysetClientBasicTest, TestReScheduleWhenSessionNotValid) {
             .Times(1);
 
         TestRunnedRequestClosure closure;
-        copysetClient.WriteChunk({}, 0, {}, 0, 0, {}, &closure);
+        copysetClient.WriteChunk({}, 1, 1, 0, {}, 0, 0, {}, &closure);
         ASSERT_FALSE(closure.IsRunned());
     }
 }

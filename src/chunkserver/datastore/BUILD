@@ -14,16 +14,14 @@
 #  limitations under the License.
 #
 
+load("//:copts.bzl", "CURVE_DEFAULT_COPTS")
+
 cc_library(
     name = "chunkserver_datastore",
     srcs = glob([
                 "*.cpp",
                 "*.h"
            ]),
-    linkopts = ([
-        "-pthread",
-        "-std=c++11",
-    ]),
     visibility = ["//visibility:public"],
     deps = [
         "//external:braft",
@@ -33,6 +31,8 @@ cc_library(
         "//include/chunkserver:include-chunkserver",
         "//src/fs:lfs",
         "//src/common:curve_common",
-        "//external:json"
+        "//external:json",
+        "@com_google_absl//absl/utility",
     ],
+    copts = CURVE_DEFAULT_COPTS,
 )

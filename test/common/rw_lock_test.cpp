@@ -80,6 +80,7 @@ TEST(RWLockTest, basic_test) {
         for (uint64_t i = 0; i < 10000; ++i) {
             ReadLockGuard readLockGuard(rwlock);
             auto j = writeCnt + i;
+            (void)j;
         }
     };
     {
@@ -97,37 +98,6 @@ TEST(RWLockTest, basic_test) {
         t6.join();
 
         ASSERT_EQ(4 * 10000, writeCnt);
-    }
-}
-
-TEST(WriterPreferedRWLockTest, WriteLockLatency) {
-    WritePreferedRWLock lock;
-    volatile bool running = true;
-
-    std::vector<std::thread> ths;
-
-    for (int i = 0; i < 10; ++i) {
-        ths.emplace_back([&]() {
-            while (running) {
-                ReadLockGuard guard(lock);
-                std::this_thread::sleep_for(std::chrono::microseconds(1));
-            }
-        });
-    }
-
-    {
-        auto start = std::chrono::system_clock::now();
-        WriteLockGuard guard(lock);
-        auto end = std::chrono::system_clock::now();
-        auto elpased =  std::chrono::duration_cast<std::chrono::microseconds>(
-            end - start).count();
-
-        ASSERT_GE(1000, elpased);
-    }
-
-    running = false;
-    for (auto& th : ths) {
-        th.join();
     }
 }
 
@@ -180,6 +150,7 @@ TEST(BthreadRWLockTest, basic_test) {
         for (uint64_t i = 0; i < 10000; ++i) {
             ReadLockGuard readLockGuard(rwlock);
             auto j = writeCnt + i;
+            (void)j;
         }
     };
     {

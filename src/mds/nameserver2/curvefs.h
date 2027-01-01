@@ -30,6 +30,7 @@
 #include <thread>  //NOLINT
 #include <chrono>  //NOLINT
 #include <unordered_map>
+#include <map>
 #include "proto/nameserver2.pb.h"
 #include "src/mds/nameserver2/namespace_storage.h"
 #include "src/mds/common/mds_define.h"
@@ -41,8 +42,11 @@
 #include "src/common/authenticator.h"
 #include "src/mds/nameserver2/allocstatistic/alloc_statistic.h"
 #include "src/mds/snapshotcloneclient/snapshotclone_client.h"
+#include "src/mds/topology/topology_service_manager.h"
+
 using curve::common::Authenticator;
 using curve::mds::snapshotcloneclient::SnapshotCloneClient;
+using curve::common::ChunkServerLocation;
 
 namespace curve {
 namespace mds {
@@ -70,6 +74,7 @@ struct CurveFSOption {
     RootAuthOption authOptions;
     FileRecordOptions fileRecordOptions;
     ThrottleOption throttleOption;
+    std::map<std::string, std::string> poolsetRules;
 };
 
 struct AllocatedSize {
@@ -138,6 +143,7 @@ class CurveFS {
      *  @return return StatusCode::kOK if succeeded
      */
     StatusCode CreateFile(const std::string & fileName,
+                          std::string poolset,
                           const std::string& owner,
                           FileType filetype,
                           uint64_t length,
@@ -212,6 +218,27 @@ class CurveFS {
                            uint64_t fileId);
 
     /**
+     *  @brief check or assign poolset name
+     *  @param[in|out] poolset: poolset name
+     *  @return StatusCode::kOK if success
+     */
+    StatusCode CheckOrAssignPoolset(const std::string& filename,
+                                    std::string* poolset) const;
+
+    /**
+     * @brief increase file epoch
+     *
+     * @param filename  volume path
+     * @param fileinfo  volume info
+     * @param cslocs  chunkserver list needed to update epoch
+     *
+     * @return StatusCode::kOK if succeeded
+     */
+    StatusCode IncreaseFileEpoch(const std::string &filename,
+        FileInfo *fileinfo,
+        ::google::protobuf::RepeatedPtrField<ChunkServerLocation> *cslocs);
+
+    /**
      *  @brief get information of all files in the directory
      *  @param dirname
      *  @param files: results found
@@ -272,6 +299,14 @@ class CurveFS {
         const std::string & filename,
         offset_t offset,
         bool allocateIfNoExist, PageFileSegment *segment);
+
+    /**
+     * @brief deallocate file segment start at offset
+     * @param filename
+     * @param offset
+     * @return On success, return StatusCode::kOK
+     */
+    StatusCode DeAllocateSegment(const std::string& filename, uint64_t offset);
 
     /**
      *  @brief get the root file info
@@ -370,7 +405,8 @@ class CurveFS {
      *  @return StatusCode::kOK if succeeded
      */
     StatusCode CloseFile(const std::string &fileName,
-                         const std::string &sessionID);
+                         const std::string &sessionID,
+                         const std::string &clientIP, uint32_t clientPort);
 
     /**
      *  @brief update the valid period of the session
@@ -416,6 +452,7 @@ class CurveFS {
                             ChunkSizeType chunksize,
                             uint64_t stripeUnit,
                             uint64_t stripeCount,
+                            std::string poolset,
                             FileInfo *fileInfo,
                             const std::string & cloneSource = "",
                             uint64_t cloneLength = 0);
@@ -458,6 +495,18 @@ class CurveFS {
                               const std::string &owner,
                               const std::string &signature,
                               uint64_t date);
+
+    /**
+     * @brief Check if epoch is greater than file.epoch()
+     *
+     * @param filename  file name
+     * @param epoch epoch
+     *
+     *  @return StatusCode::kOK if succeeded,
+     *          StatusCode::kEpochTooOld if failed.
+     */
+    StatusCode CheckEpoch(const std::string &filename,
+                                   uint64_t epoch);
 
     /**
      *  @brief Check whether the owner passed in match the actual owner of the
@@ -518,7 +567,7 @@ class CurveFS {
      * @return StatusCode::kOK if succeeded, StatusCode::kFileNotExists if failed //NOLINT
      */
     StatusCode FindFileMountPoint(const std::string& fileName,
-                                  ClientInfo* clientInfo);
+                                  std::vector<ClientInfo>* clientInfos);
 
     /**
      * @brief List volumes on copysets
@@ -574,6 +623,22 @@ class CurveFS {
      */
     uint64_t GetMaxFileLength();
 
+    /**
+     * @brief build epoch map
+     *
+     * @param epochMap epoch map
+     *
+     * @return StatusCode::kOK if succeeded, StatusCode::kFileNotExists if failed //NOLINT
+     */
+    StatusCode BuildEpochMap(::google::protobuf::Map<
+        ::google::protobuf::uint64, ::google::protobuf::uint64> *epochMap);
+
+    /**
+     * @brief get the block size of curve volume
+     * @return block size
+     */
+    uint32_t GetBlockSize() const;
+
  private:
     CurveFS() = default;
 
@@ -621,6 +686,8 @@ class CurveFS {
     bool CheckSignature(const std::string& owner,
                         const std::string& signature,
                         uint64_t date);
+
+    bool CheckSegmentOffset(const FileInfo& fileInfo, uint64_t offset) const;
 
     StatusCode CheckPathOwnerInternal(const std::string &filename,
                               const std::string &owner,
@@ -746,10 +813,10 @@ class CurveFS {
     StatusCode ListCloneSourceFileSegments(
         const FileInfo* fileInfo, CloneSourceSegment* cloneSourceSegment) const;
 
-    StatusCode CheckStripeParam(uint64_t stripeUnit,
-                           uint64_t stripeCount);
+    FileThrottleParams GenerateDefaultThrottleParams(uint64_t length) const;
 
-    FileThrottleParams GenerateThrottleParams(uint64_t length) const;
+    bool IsDefaultThrottleParams(const FileThrottleParams &params,
+                                 uint64_t length) const;
 
  private:
     FileInfo rootFileInfo_;
@@ -769,8 +836,34 @@ class CurveFS {
     uint64_t minFileLength_;
     uint64_t maxFileLength_;
     std::chrono::steady_clock::time_point startTime_;
+
+    std::map<std::string, std::string> poolsetRules_;
 };
 extern CurveFS &kCurveFS;
+
+using ::curve::mds::topology::ChunkServerRegistInfoBuilder;
+class ChunkServerRegistInfoBuilderImpl : public ChunkServerRegistInfoBuilder {
+ public:
+    explicit ChunkServerRegistInfoBuilderImpl(CurveFS *cfs)
+      : cfs_(cfs) {}
+    virtual ~ChunkServerRegistInfoBuilderImpl() {}
+    int BuildEpochMap(::google::protobuf::Map<
+        ::google::protobuf::uint64,
+        ::google::protobuf::uint64> *epochMap) override;
+
+ private:
+    CurveFS *cfs_;
+};
+
+StatusCode CheckStripeParam(uint64_t segmentSize,
+                            uint64_t chunkSize,
+                            uint64_t stripeUnit,
+                            uint64_t stripeCount);
+
+std::string SelectPoolsetByRules(
+        const std::string& filename,
+        const std::map<std::string, std::string>& rules);
+
 }   // namespace mds
 }   // namespace curve
 #endif   // SRC_MDS_NAMESERVER2_CURVEFS_H_

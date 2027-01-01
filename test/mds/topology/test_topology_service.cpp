@@ -72,13 +72,13 @@ class TestTopologyService : public ::testing::Test {
         auto codec = std::make_shared<TopologyStorageCodec>();
         auto storage_ =
             std::make_shared<TopologyStorageEtcd>(etcdClient_, codec);
+        auto topo_ = std::make_shared<TopologyImpl>(
+                idGenerator_, tokenGenerator_, storage_);
 
         CopysetOption copysetOption;
         manager_ = std::make_shared<MockTopologyServiceManager>(
-                       std::make_shared<TopologyImpl>(idGenerator_,
-                               tokenGenerator_,
-                               storage_),
-                       std::make_shared<CopysetManager>(copysetOption));
+                topo_, std::make_shared<TopologyStatImpl>(topo_),
+                std::make_shared<CopysetManager>(copysetOption));
 
         TopologyServiceImpl *topoService = new TopologyServiceImpl(manager_);
         ASSERT_EQ(0, server_->AddService(topoService,
@@ -119,6 +119,9 @@ TEST_F(TestTopologyService, test_RegistChunkServer_success) {
     request.set_hostip("3");
     request.set_port(8888);
     request.set_externalip("127.0.0.1");
+    request.set_chunkfilepoolsize(100000);
+    request.set_usechunkfilepoolaswalpool(true);
+    request.set_usechunkfilepoolaswalpoolreserve(15);
 
     ChunkServerRegistResponse response;
 
@@ -152,6 +155,9 @@ TEST_F(TestTopologyService, test_RegistChunkServer_fail) {
     request.set_hostip("3");
     request.set_port(8888);
     request.set_externalip("127.0.0.1");
+    request.set_chunkfilepoolsize(100000);
+    request.set_usechunkfilepoolaswalpool(true);
+    request.set_usechunkfilepoolaswalpoolreserve(15);
 
     ChunkServerRegistResponse response;
 
@@ -283,6 +289,62 @@ TEST_F(TestTopologyService, test_GetChunkServer_fail) {
     }
 
     ASSERT_EQ(kTopoErrCodeInvalidParam, response.statuscode());
+}
+
+TEST_F(TestTopologyService, test_GetChunkServerInCluster_success) {
+    brpc::Channel channel;
+    if (channel.Init(listenAddr_, NULL) != 0) {
+        FAIL() << "Fail to init channel "
+               << std::endl;
+    }
+
+    TopologyService_Stub stub(&channel);
+
+    brpc::Controller cntl;
+    GetChunkServerInClusterRequest request;
+    GetChunkServerInClusterResponse response;
+
+    GetChunkServerInClusterResponse reps;
+    reps.set_statuscode(kTopoErrCodeSuccess);
+    EXPECT_CALL(*manager_, GetChunkServerInCluster(_, _))
+    .Times(1)
+    .WillOnce(SetArgPointee<1>(reps));
+
+    stub.GetChunkServerInCluster(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        FAIL() << cntl.ErrorText() << std::endl;
+    }
+
+    ASSERT_EQ(kTopoErrCodeSuccess, response.statuscode());
+}
+
+TEST_F(TestTopologyService, test_GetChunkServerInCluster_fail) {
+    brpc::Channel channel;
+    if (channel.Init(listenAddr_, NULL) != 0) {
+        FAIL() << "Fail to init channel "
+               << std::endl;
+    }
+
+    TopologyService_Stub stub(&channel);
+
+    brpc::Controller cntl;
+    GetChunkServerInClusterRequest request;
+    GetChunkServerInClusterResponse response;
+
+    GetChunkServerInClusterResponse reps;
+    reps.set_statuscode(kTopoErrCodeChunkServerNotFound);
+    EXPECT_CALL(*manager_, GetChunkServerInCluster(_, _))
+    .Times(1)
+    .WillOnce(SetArgPointee<1>(reps));
+
+    stub.GetChunkServerInCluster(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        FAIL() << cntl.ErrorText() << std::endl;
+    }
+
+    ASSERT_EQ(kTopoErrCodeChunkServerNotFound, response.statuscode());
 }
 
 TEST_F(TestTopologyService, test_DeleteChunkServer_success) {
@@ -418,6 +480,7 @@ TEST_F(TestTopologyService, test_RegistServer_success) {
     request.set_internalip("2");
     request.set_externalip("3");
     request.set_desc("4");
+    request.set_poolsetname("ssdPoolset1");
 
     ServerRegistResponse response;
 
@@ -450,6 +513,7 @@ TEST_F(TestTopologyService, test_RegistServer_fail) {
     request.set_internalip("2");
     request.set_externalip("3");
     request.set_desc("4");
+    request.set_poolsetname("ssdPoolset1");
 
     ServerRegistResponse response;
 
@@ -885,6 +949,7 @@ TEST_F(TestTopologyService, test_CreatePhysicalPool_success) {
     brpc::Controller cntl;
     PhysicalPoolRequest request;
     request.set_physicalpoolid(1);
+    request.set_poolsetname("ssdPoolset1");
 
     PhysicalPoolResponse response;
 
@@ -914,6 +979,7 @@ TEST_F(TestTopologyService, test_CreatePhysicalPool_fail) {
     brpc::Controller cntl;
     PhysicalPoolRequest request;
     request.set_physicalpoolid(1);
+    request.set_poolsetname("ssdPoolset1");
 
     PhysicalPoolResponse response;
 
@@ -1047,6 +1113,7 @@ TEST_F(TestTopologyService, test_GetPhysicalPool_fail) {
     ASSERT_EQ(kTopoErrCodeInvalidParam, response.statuscode());
 }
 
+
 TEST_F(TestTopologyService, test_ListPhysicalPool_success) {
     brpc::Channel channel;
     if (channel.Init(listenAddr_, NULL) != 0) {
@@ -1101,6 +1168,37 @@ TEST_F(TestTopologyService, test_ListPhysicalPool_fail) {
     }
 
     ASSERT_EQ(kTopoErrCodeInvalidParam, response.statuscode());
+}
+
+TEST_F(TestTopologyService, test_ListPhysicalPoolsInPoolset_success) {
+    brpc::Channel channel;
+    if (channel.Init(listenAddr_, NULL) != 0) {
+        FAIL() << "Fail to init channel "
+               << std::endl;
+    }
+
+    TopologyService_Stub stub(&channel);
+
+    brpc::Controller cntl;
+    ListPhysicalPoolsInPoolsetRequest request;
+    request.add_poolsetid(1);
+    request.add_poolsetid(2);
+    request.add_poolsetid(3);
+
+    ListPhysicalPoolResponse response;
+
+    ListPhysicalPoolResponse reps;
+    reps.set_statuscode(kTopoErrCodeSuccess);
+    EXPECT_CALL(*manager_, ListPhysicalPoolsInPoolset(_, _))
+    .WillRepeatedly(SetArgPointee<1>(reps));
+
+    stub.ListPhysicalPoolsInPoolset(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        FAIL() << cntl.ErrorText() << std::endl;
+    }
+
+    ASSERT_EQ(kTopoErrCodeSuccess, response.statuscode());
 }
 
 TEST_F(TestTopologyService, test_CreateLogicalPool_success) {
@@ -1403,6 +1501,223 @@ TEST_F(TestTopologyService, test_SetLogicalPool_fail) {
     ASSERT_EQ(kTopoErrCodeInvalidParam, response.statuscode());
 }
 
+TEST_F(TestTopologyService, TestSetLogicalPoolScanState) {
+    brpc::Channel channel;
+    brpc::Controller cntl;
+    SetLogicalPoolScanStateRequest request;
+    SetLogicalPoolScanStateResponse response;
+
+    ASSERT_EQ(channel.Init(listenAddr_, NULL), 0);
+    TopologyService_Stub stub(&channel);
+
+    // CASE 1: Set logical pool scan state success
+    {
+        SetLogicalPoolScanStateResponse resp;
+        resp.set_statuscode(kTopoErrCodeSuccess);
+        EXPECT_CALL(*manager_, SetLogicalPoolScanState(_, _))
+            .WillOnce(SetArgPointee<1>(resp));
+
+        request.set_logicalpoolid(1);
+        request.set_scanenable(true);
+        stub.SetLogicalPoolScanState(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(response.statuscode(), kTopoErrCodeSuccess);
+    }
+
+    // CASE 2: Set logical pool scan state fail
+    {
+        cntl.Reset();
+        SetLogicalPoolScanStateResponse resp;
+        resp.set_statuscode(kTopoErrCodeLogicalPoolNotFound);
+        EXPECT_CALL(*manager_, SetLogicalPoolScanState(_, _))
+            .WillOnce(SetArgPointee<1>(resp));
+
+        request.set_logicalpoolid(1);
+        request.set_scanenable(true);
+        stub.SetLogicalPoolScanState(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(response.statuscode(), kTopoErrCodeLogicalPoolNotFound);
+    }
+}
+
+TEST_F(TestTopologyService, test_CreatePoolset_success) {
+    brpc::Channel channel;
+    if (channel.Init(listenAddr_, NULL) != 0) {
+        FAIL() << "Fail to init channel "
+               << std::endl;
+    }
+
+    TopologyService_Stub stub(&channel);
+
+    brpc::Controller cntl;
+    PoolsetRequest request;
+    request.set_poolsetname("ssdPoolset1");
+
+    PoolsetResponse response;
+
+    PoolsetResponse reps;
+    reps.set_statuscode(kTopoErrCodeSuccess);
+    EXPECT_CALL(*manager_, CreatePoolset(_, _))
+    .WillRepeatedly(SetArgPointee<1>(reps));
+
+    stub.CreatePoolset(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        FAIL() << cntl.ErrorText() << std::endl;
+    }
+
+    ASSERT_EQ(kTopoErrCodeSuccess, response.statuscode());
+}
+
+
+TEST_F(TestTopologyService, test_CreatePoolset_fail) {
+    brpc::Channel channel;
+    if (channel.Init(listenAddr_, NULL) != 0) {
+        FAIL() << "Fail to init channel "
+               << std::endl;
+    }
+
+    TopologyService_Stub stub(&channel);
+
+    brpc::Controller cntl;
+    PoolsetRequest request;
+    request.set_poolsetname("ssdPoolset1");
+
+    PoolsetResponse response;
+
+    PoolsetResponse reps;
+    reps.set_statuscode(kTopoErrCodeInvalidParam);
+    EXPECT_CALL(*manager_, CreatePoolset(_, _))
+    .WillRepeatedly(SetArgPointee<1>(reps));
+
+    stub.CreatePoolset(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        FAIL() << cntl.ErrorText() << std::endl;
+    }
+
+    ASSERT_EQ(kTopoErrCodeInvalidParam, response.statuscode());
+}
+
+TEST_F(TestTopologyService, test_DeletePoolset_success) {
+    brpc::Channel channel;
+    if (channel.Init(listenAddr_, NULL) != 0) {
+        FAIL() << "Fail to init channel "
+               << std::endl;
+    }
+
+    TopologyService_Stub stub(&channel);
+
+    brpc::Controller cntl;
+    PoolsetRequest request;
+    request.set_poolsetname("ssdPoolset1");
+
+    PoolsetResponse response;
+
+    PoolsetResponse reps;
+    reps.set_statuscode(kTopoErrCodeSuccess);
+    EXPECT_CALL(*manager_, DeletePoolset(_, _))
+    .WillRepeatedly(SetArgPointee<1>(reps));
+
+    stub.DeletePoolset(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        FAIL() << cntl.ErrorText() << std::endl;
+    }
+
+    ASSERT_EQ(kTopoErrCodeSuccess, response.statuscode());
+}
+
+
+TEST_F(TestTopologyService, test_DeletePoolset_fail) {
+    brpc::Channel channel;
+    if (channel.Init(listenAddr_, NULL) != 0) {
+        FAIL() << "Fail to init channel "
+               << std::endl;
+    }
+
+    TopologyService_Stub stub(&channel);
+
+    brpc::Controller cntl;
+    PoolsetRequest request;
+    request.set_poolsetname("ssdPoolset1");
+
+    PoolsetResponse response;
+
+    PoolsetResponse reps;
+    reps.set_statuscode(kTopoErrCodeInvalidParam);
+    EXPECT_CALL(*manager_, DeletePoolset(_, _))
+    .WillRepeatedly(SetArgPointee<1>(reps));
+
+    stub.DeletePoolset(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        FAIL() << cntl.ErrorText() << std::endl;
+    }
+
+    ASSERT_EQ(kTopoErrCodeInvalidParam, response.statuscode());
+}
+
+TEST_F(TestTopologyService, test_GetPoolset_success) {
+    brpc::Channel channel;
+    if (channel.Init(listenAddr_, NULL) != 0) {
+        FAIL() << "Fail to init channel "
+               << std::endl;
+    }
+
+    TopologyService_Stub stub(&channel);
+
+    brpc::Controller cntl;
+    PoolsetRequest request;
+    request.set_poolsetname("ssdPoolset1");
+
+    PoolsetResponse response;
+
+    PoolsetResponse reps;
+    reps.set_statuscode(kTopoErrCodeSuccess);
+    EXPECT_CALL(*manager_, GetPoolset(_, _))
+    .WillRepeatedly(SetArgPointee<1>(reps));
+
+    stub.GetPoolset(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        FAIL() << cntl.ErrorText() << std::endl;
+    }
+
+    ASSERT_EQ(kTopoErrCodeSuccess, response.statuscode());
+}
+
+
+TEST_F(TestTopologyService, test_ListPoolset_success) {
+    brpc::Channel channel;
+    if (channel.Init(listenAddr_, NULL) != 0) {
+        FAIL() << "Fail to init channel "
+               << std::endl;
+    }
+
+    TopologyService_Stub stub(&channel);
+
+    brpc::Controller cntl;
+    ListPoolsetRequest request;
+
+    ListPoolsetResponse response;
+
+    ListPoolsetResponse reps;
+    reps.set_statuscode(kTopoErrCodeSuccess);
+    EXPECT_CALL(*manager_, ListPoolset(_, _))
+    .WillRepeatedly(SetArgPointee<1>(reps));
+
+    stub.ListPoolset(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        FAIL() << cntl.ErrorText() << std::endl;
+    }
+
+    ASSERT_EQ(kTopoErrCodeSuccess, response.statuscode());
+}
+
+
+
 TEST_F(TestTopologyService, test_GetChunkServerListInCopySets_success) {
     brpc::Channel channel;
     if (channel.Init(listenAddr_, NULL) != 0) {
@@ -1575,6 +1890,45 @@ TEST_F(TestTopologyService, test_GetCopySetsInCluster_fail) {
     ASSERT_EQ(kTopoErrCodeInvalidParam, response.statuscode());
 }
 
+TEST_F(TestTopologyService, TestGetCopyset) {
+    brpc::Channel channel;
+    brpc::Controller cntl;
+    GetCopysetRequest request;
+    GetCopysetResponse response;
+
+    ASSERT_EQ(channel.Init(listenAddr_, NULL), 0);
+    TopologyService_Stub stub(&channel);
+
+    // CASE 1: Get copyset success
+    {
+        GetCopysetResponse resp;
+        resp.set_statuscode(kTopoErrCodeSuccess);
+        EXPECT_CALL(*manager_, GetCopyset(_, _))
+            .WillOnce(SetArgPointee<1>(resp));
+
+        request.set_logicalpoolid(1);
+        request.set_copysetid(1);
+        stub.GetCopyset(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(response.statuscode(), kTopoErrCodeSuccess);
+    }
+
+    // CASE 2: Get copyset fail with copyset not found
+    {
+        cntl.Reset();
+        GetCopysetResponse resp;
+        resp.set_statuscode(kTopoErrCodeCopySetNotFound);
+        EXPECT_CALL(*manager_, GetCopyset(_, _))
+            .WillOnce(SetArgPointee<1>(resp));
+
+        request.set_logicalpoolid(1);
+        request.set_copysetid(1);
+        stub.GetCopyset(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(response.statuscode(), kTopoErrCodeCopySetNotFound);
+    }
+}
+
 TEST_F(TestTopologyService, test_SetCopysetsAvailFlag_success) {
     brpc::Channel channel;
     if (channel.Init(listenAddr_, NULL) != 0) {
@@ -1696,5 +2050,3 @@ TEST_F(TestTopologyService, test_ListUnAvailCopySets_fail) {
 }  // namespace topology
 }  // namespace mds
 }  // namespace curve
-
-

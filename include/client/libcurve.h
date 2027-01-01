@@ -29,6 +29,8 @@
 #include <map>
 #include <string>
 
+#include "libcurve_define.h"  // NOLINT
+
 #define IO_ALIGNED_BLOCK_SIZE 4096
 #define PATH_MAX_SIZE         4096
 #define NAME_MAX_SIZE         256
@@ -41,90 +43,6 @@ enum FileType {
     INODE_SNAPSHOT_PAGEFILE = 4
 };
 
-enum LIBCURVE_ERROR {
-    // 操作成功
-    OK                      = 0,
-    // 文件或者目录已存在
-    EXISTS                  = 1,
-    // 操作失败
-    FAILED                  = 2,
-    // 禁止IO
-    DISABLEIO               = 3,
-    // 认证失败
-    AUTHFAIL                = 4,
-    // 正在删除
-    DELETING                = 5,
-    // 文件不存在
-    NOTEXIST                = 6,
-    // 快照中
-    UNDER_SNAPSHOT          = 7,
-    // 非快照期间
-    NOT_UNDERSNAPSHOT       = 8,
-    // 删除错误
-    DELETE_ERROR            = 9,
-    // segment未分配
-    NOT_ALLOCATE            = 10,
-    // 操作不支持
-    NOT_SUPPORT             = 11,
-    // 目录非空
-    NOT_EMPTY               = 12,
-    // 禁止缩容
-    NO_SHRINK_BIGGER_FILE   = 13,
-    // session不存在
-    SESSION_NOTEXISTS       = 14,
-    // 文件被占用
-    FILE_OCCUPIED           = 15,
-    // 参数错误
-    PARAM_ERROR             = 16,
-    // MDS一侧存储错误
-    INTERNAL_ERROR           = 17,
-    // crc检查错误
-    CRC_ERROR               = 18,
-    // request参数存在问题
-    INVALID_REQUEST         = 19,
-    // 磁盘存在问题
-    DISK_FAIL               = 20,
-    // 空间不足
-    NO_SPACE                = 21,
-    // IO未对齐
-    NOT_ALIGNED             = 22,
-    // 文件正在被关闭，fd不可用
-    BAD_FD                  = 23,
-    // 文件长度不满足要求
-    LENGTH_NOT_SUPPORT      = 24,
-    // session不存在
-    SESSION_NOT_EXIST       = 25,
-    // 状态异常
-    STATUS_NOT_MATCH        = 26,
-    // 删除文件正常被克隆
-    DELETE_BEING_CLONED     = 27,
-    // client版本不支持快照
-    CLIENT_NOT_SUPPORT_SNAPSHOT = 28,
-    // snapshot功能禁用中
-    SNAPSTHO_FROZEN = 29,
-    // 未知错误
-    UNKNOWN                 = 100
-};
-
-const char* ErrorNum2ErrorName(LIBCURVE_ERROR err);
-
-typedef enum LIBCURVE_OP {
-    LIBCURVE_OP_READ,
-    LIBCURVE_OP_WRITE,
-    LIBCURVE_OP_MAX,
-} LIBCURVE_OP;
-
-typedef void (*LibCurveAioCallBack)(struct CurveAioContext* context);
-
-typedef struct CurveAioContext {
-    off_t offset;
-    size_t length;
-    int ret;
-    LIBCURVE_OP op;
-    LibCurveAioCallBack cb;
-    void* buf;
-} CurveAioContext;
-
 typedef struct FileStatInfo {
     uint64_t        id;
     uint64_t        parentid;
@@ -136,6 +54,7 @@ typedef struct FileStatInfo {
     int             fileStatus;
     uint64_t        stripeUnit;
     uint64_t        stripeCount;
+    uint32_t        blocksize;
 } FileStatInfo_t;
 
 // 存储用户信息
@@ -163,6 +82,8 @@ typedef struct DirInfo {
 extern "C" {
 #endif
 
+const char* LibCurveErrorName(LIBCURVE_ERROR err);
+
 /**
  * 初始化系统
  * @param: path为配置文件路径
@@ -177,6 +98,15 @@ int Init(const char* path);
  * @return: 返回文件fd
  */
 int Open4Qemu(const char* filename);
+
+
+/**
+ * increase epoch
+ * @param: filename, filename include userinfo
+ *         e.g: /1.img_userinfo_
+ * @return: 0 for success, -1 for fail
+ */
+int IncreaseEpoch(const char* filename);
 
 /**
  * 打开文件，非qemu场景
@@ -196,20 +126,6 @@ int Open(const char* filename, const C_UserInfo_t* userinfo);
 int Create(const char* filename,
            const C_UserInfo_t* userinfo,
            size_t size);
-
-/**
- * create file with stripe
- * @param: filename  file name
- * @param: userinfo  user info
- * @param: size      file size
- * @param: stripeUnit block in stripe size
- * @param: stripeCount stripe count in one stripe
- *
- * @return: success return 0, fail return less than 0
- */
-int Create2(const char* filename,
-           const C_UserInfo_t* userinfo,
-           size_t size, uint64_t stripeUnit, uint64_t stripeCount);
 
 /**
  * 同步模式读
@@ -232,6 +148,16 @@ int Read(int fd, char* buf, off_t offset, size_t length);
 int Write(int fd, const char* buf, off_t offset, size_t length);
 
 /**
+ * @brief Synchronous discard operation
+ * @param fd file descriptor
+ * @param offset discard offset
+ * @param length discard length
+ * @return On success, return 0.
+ *         On error, returns a negative value.
+ */
+int Discard(int fd, off_t offset, size_t length);
+
+/**
  * 异步模式读
  * @param: fd为当前open返回的文件描述符
  * @param: aioctx为异步读写的io上下文，保存基本的io信息
@@ -246,6 +172,14 @@ int AioRead(int fd, CurveAioContext* aioctx);
  * @return: 成功返回 0,否则-LIBCURVE_ERROR::FAILED
  */
 int AioWrite(int fd, CurveAioContext* aioctx);
+
+/**
+ * @brief Asynchronous discard operation
+ * @param fd file descriptor
+ * @param aioctx async request context
+ * @return 0 means success, otherwise it means failure
+ */
+int AioDiscard(int fd, CurveAioContext* aioctx);
 
 /**
  * 重命名文件
@@ -421,13 +355,24 @@ typedef struct UserInfo {
 
     UserInfo() = default;
 
-    UserInfo(const std::string& own, const std::string& pwd)
+    UserInfo(const std::string& own, const std::string& pwd = "")
       : owner(own), password(pwd) {}
 
     bool Valid() const {
         return !owner.empty();
     }
 } UserInfo_t;
+
+inline bool operator==(const UserInfo& lhs, const UserInfo& rhs) {
+    return lhs.owner == rhs.owner && lhs.password == rhs.password;
+}
+
+struct OpenFlags {
+    bool exclusive;
+    std::string confPath;
+
+    OpenFlags() : exclusive(true) {}
+};
 
 class CurveClient {
  public:
@@ -447,13 +392,21 @@ class CurveClient {
     virtual void UnInit();
 
     /**
+     * increase epoch
+     * @param: filename, filename include userinfo
+     *         e.g: /1.img_userinfo_
+     * @return: 0 for success, -1 for fail
+     */
+    virtual int IncreaseEpoch(const std::string& filename);
+
+    /**
      * 打开文件
      * @param filename 文件名，格式为：文件名_用户名_
      * @param[out] sessionId session Id
      * @return 成功返回fd，失败返回-1
      */
     virtual int Open(const std::string& filename,
-                     std::string* sessionId);
+                     const OpenFlags& openflags);
 
     /**
      * 重新打开文件
@@ -463,8 +416,7 @@ class CurveClient {
      * @return 成功返回fd，失败返回-1
      */
     virtual int ReOpen(const std::string& filename,
-                       const std::string& sessionId,
-                       std::string* newSessionId);
+                       const OpenFlags& openflags);
 
     /**
      * 关闭文件
@@ -484,10 +436,10 @@ class CurveClient {
 
     /**
      * 获取文件大小
-     * @param filename 文件名，格式为：文件名_用户名_
+     * @param fd 文件fd
      * @return 返回错误码
      */
-    virtual int64_t StatFile(const std::string& filename);
+    virtual int64_t StatFile(int fd, FileStatInfo* fileStat);
 
     /**
      * 异步读
@@ -507,6 +459,14 @@ class CurveClient {
      */
     virtual int AioWrite(int fd, CurveAioContext* aioctx,
                          UserDataType dataType);
+
+    /**
+     * @brief Async Discard
+     * @param fd file descriptor
+     * @param aioctx async request context
+     * @return return error code, 0(LIBCURVE_ERROR::OK) means success
+     */
+    virtual int AioDiscard(int fd, CurveAioContext* aioctx);
 
     /**
      * 测试使用，设置fileclient

@@ -19,7 +19,7 @@ import "proto/common.proto";
 package curve.mds;
 
 option cc_generic_services = true;
-
+option go_package = "proto/nameserver2";
 
 // fileinfo
 enum FileType {
@@ -92,6 +92,9 @@ message FileInfo {
     optional    uint64      stripeCount = 16;
 
     optional    FileThrottleParams throttleParams = 17;
+    optional    uint64      epoch = 18;
+    optional    string      poolset = 19;
+    optional    uint32      blocksize = 20;
 }
 
 // status code
@@ -163,7 +166,10 @@ enum  StatusCode {
     kRecoverFileCloneMetaInstalled = 138;
     // recover file fail
     kRecoverFileError = 139;
-
+    // epoch too old
+    kEpochTooOld = 140;
+    // poolset doesn't exist
+    kPoolsetNotExist = 141;
     // 元数据存储错误
     kStorageError = 501;
     // 内部错误
@@ -184,6 +190,11 @@ message PageFileSegment {
     repeated  PageFileChunkInfo chunks = 5;
 }
 
+message DiscardSegmentInfo {
+    required FileInfo fileInfo = 1;
+    required PageFileSegment pageFileSegment = 2;
+}
+
 message CreateFileRequest {
     required string     fileName = 1;
     required FileType   fileType = 3;
@@ -194,6 +205,7 @@ message CreateFileRequest {
     required uint64     date = 6;
     optional uint64     stripeUnit = 7;
     optional uint64     stripeCount = 8;
+    optional string     poolset = 9;
 };
 
 message CreateFileResponse {
@@ -247,11 +259,25 @@ message GetOrAllocateSegmentRequest {
     required string     owner = 2;
     optional string     signature = 6;
     required uint64     date = 7;
+
+    optional uint64     epoch = 8;
 }
 
 message GetOrAllocateSegmentResponse {
     required StatusCode statusCode = 1;
     optional PageFileSegment pageFileSegment = 2;
+}
+
+message DeAllocateSegmentRequest {
+    required string fileName = 1;
+    required string owner = 2;
+    required uint64 offset = 3;
+    optional string signature = 4;
+    required uint64 date = 5;
+}
+
+message DeAllocateSegmentResponse {
+    required StatusCode statusCode = 1;
 }
 
 message RenameFileRequest {
@@ -425,6 +451,9 @@ message CloseFileRequest {
     required string     owner = 3;
     optional string     signature = 4;
     required uint64     date = 5;
+
+    optional string     clientIP = 6;
+    optional uint32     clientPort = 7;
 };
 
 // statusCode返回值，详见StatusCode定义:
@@ -474,6 +503,7 @@ message  CreateCloneFileRequest {
     required string     cloneSource = 9;
     optional uint64     stripeUnit = 10;
     optional uint64     stripeCount = 11;
+    optional string     poolset = 12;
 }
 
 message CreateCloneFileResponse {
@@ -537,7 +567,7 @@ message FindFileMountPointRequest {
 
 message FindFileMountPointResponse {
     required StatusCode statusCode = 1;
-    optional ClientInfo clientInfo = 2;
+    repeated ClientInfo clientInfo = 2;
 }
 
 message ListVolumesOnCopysetsRequest {
@@ -561,6 +591,20 @@ message UpdateFileThrottleParamsResponse {
     required StatusCode statusCode = 1;
 }
 
+message IncreaseFileEpochRequest {
+    required string     fileName = 1;
+
+    required string     owner = 2;
+    optional string     signature = 3;
+    required uint64     date = 4;
+}
+
+message IncreaseFileEpochResponse {
+    required StatusCode statusCode = 1;
+    optional FileInfo fileInfo = 2;
+    repeated common.ChunkServerLocation csLocs = 3;
+}
+
 service CurveFSService {
     // basic rpcs
     rpc     CreateFile(CreateFileRequest) returns (CreateFileResponse);
@@ -569,10 +613,12 @@ service CurveFSService {
     rpc     GetFileInfo(GetFileInfoRequest) returns (GetFileInfoResponse);
     rpc     GetOrAllocateSegment(GetOrAllocateSegmentRequest)
                 returns (GetOrAllocateSegmentResponse);
+    rpc     DeAllocateSegment(DeAllocateSegmentRequest) returns (DeAllocateSegmentResponse);
     rpc     RenameFile(RenameFileRequest) returns (RenameFileResponse);
     rpc     ExtendFile(ExtendFileRequest) returns (ExtendFileResponse);
     rpc     ChangeOwner(ChangeOwnerRequest) returns (ChangeOwnerResponse);
     rpc     ListDir(ListDirRequest) returns (ListDirResponse);
+    rpc     IncreaseFileEpoch(IncreaseFileEpochRequest) returns (IncreaseFileEpochResponse);
 
     // snapshot rpcs
     rpc     CreateSnapShot(CreateSnapShotRequest)

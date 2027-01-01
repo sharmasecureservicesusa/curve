@@ -33,6 +33,7 @@ enum SchedulerType {
   RecoverSchedulerType,
   ReplicaSchedulerType,
   RapidLeaderSchedulerType,
+  ScanSchedulerType,
 };
 
 struct ScheduleOption {
@@ -45,12 +46,15 @@ struct ScheduleOption {
     bool enableRecoverScheduler;
     // replica switch
     bool enableReplicaScheduler;
+    // scan switch
+    bool enableScanScheduler;
 
     // xxxSchedulerIntervalSec: time interval of calculation for xxx scheduling
     uint32_t copysetSchedulerIntervalSec;
     uint32_t leaderSchedulerIntervalSec;
     uint32_t recoverSchedulerIntervalSec;
     uint32_t replicaSchedulerIntervalSec;
+    uint32_t scanSchedulerIntervalSec;
 
     // number of copyset that can operate configuration changing at the same time on single chunkserver //NOLINT
     uint32_t operatorConcurrent;
@@ -61,6 +65,7 @@ struct ScheduleOption {
     uint32_t addPeerTimeLimitSec;
     uint32_t removePeerTimeLimitSec;
     uint32_t changePeerTimeLimitSec;
+    uint32_t scanPeerTimeLimitSec;
 
     // for copysetScheduler, the (range of the number of copyset on chunkserver)
     // should not exceed (average number of copyset on chunkserver * copysetNumRangePercent) //NOLINT
@@ -79,6 +84,23 @@ struct ScheduleOption {
     // operation arrive, the operation will wait for the replay and will be
     // stuck and exceed the 'leadertimeout' if the replay takes too long time.
     uint32_t chunkserverCoolingTimeSec;
+
+    // ScanScheduler: scan start hour in one day ([0-23])
+    uint32_t scanStartHour;
+
+    // ScanScheduler: scan end hour in one day ([0-23])
+    uint32_t scanEndHour;
+
+    // ScanScheduler: scan interval for the same copyset
+    uint32_t scanIntervalSec;
+
+    // ScanScheduler: maximum number of scan copysets at the same time
+    // for every logical pool
+    uint32_t scanConcurrentPerPool;
+
+    // ScanScheduler: maximum number of scan copysets at the same time
+    // for every chunkserver
+    uint32_t scanConcurrentPerChunkserver;
 };
 
 }  // namespace schedule

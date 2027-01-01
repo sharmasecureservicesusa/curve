@@ -24,7 +24,7 @@
 #include "src/common/curve_version.h"
 #include "src/tools/curve_tool_factory.h"
 
-const char* kHelpStr = "Usage: curve_ops_tool [Command] [OPTIONS...]\n"
+static const char* kHelpStr = "Usage: curve_ops_tool [Command] [OPTIONS...]\n"
         "COMMANDS:\n"
         "space : show curve all disk type space, include total space and used space\n"  //NOLINT
         "status : show the total status of the cluster\n"
@@ -45,6 +45,7 @@ const char* kHelpStr = "Usage: curve_ops_tool [Command] [OPTIONS...]\n"
         "delete : delete the file, to force delete, should specify the --forcedelete=true\n"  //NOLINT
         "clean-recycle : clean the RecycleBin\n"
         "create : create file, file length unit is GB\n"
+        "extend : extend volume of file\n"
         "chunk-location : query the location of the chunk corresponding to the offset\n"  //NOLINT
         "check-consistency : check the consistency of three copies\n"
         "remove-peer : remove the peer from the copyset\n"
@@ -59,9 +60,11 @@ const char* kHelpStr = "Usage: curve_ops_tool [Command] [OPTIONS...]\n"
         "list-may-broken-vol: list all volumes on majority offline copysets\n"
         "set-copyset-availflag: set copysets available flags\n"
         "update-throttle: update file throttle params\n"
-        "rapid-leader-schedule: rapid leader schedule in cluster in logicalpool\n\n"  //NOLINT
+        "rapid-leader-schedule: rapid leader schedule in cluster in logicalpool\n"  //NOLINT
+        "set-scan-state: set scan state for specify logical pool\n"
+        "scan-status: show scan status\n"
+        "list-poolsets: list all poolsets in cluster\n\n"
         "You can specify the config path by -confPath to avoid typing too many options\n";  //NOLINT
-
 
 DEFINE_bool(example, false, "print the example of usage");
 DEFINE_string(confPath, "/etc/curve/tools.conf", "config file path of tools");
@@ -69,38 +72,76 @@ namespace brpc {
 DECLARE_int32(health_check_interval);
 }
 
+namespace curve {
+namespace tool {
+extern std::string rootUserName;
+extern std::string rootUserPassword;
+}  // namespace tool
+}  // namespace curve
+
 void UpdateFlagsFromConf(curve::common::Configuration* conf) {
     // 如果配置文件不存在的话不报错，以命令行为准,这是为了不强依赖配置
     // 如果配置文件存在并且没有指定命令行的话，就以配置文件为准
-    if (conf->LoadConfig()) {
-        google::CommandLineFlagInfo info;
-        if (GetCommandLineFlagInfo("mdsAddr", &info) && info.is_default) {
-            conf->GetStringValue("mdsAddr", &FLAGS_mdsAddr);
-        }
-        if (GetCommandLineFlagInfo("etcdAddr", &info) && info.is_default) {
-            conf->GetStringValue("etcdAddr", &FLAGS_etcdAddr);
-        }
-        if (GetCommandLineFlagInfo("rpcTimeout", &info) && info.is_default) {
-            conf->GetUInt64Value("rpcTimeout", &FLAGS_rpcTimeout);
-        }
-        if (GetCommandLineFlagInfo("rpcRetryTimes", &info) && info.is_default) {
-            conf->GetUInt64Value("rpcRetryTimes", &FLAGS_rpcRetryTimes);
-        }
-        if (GetCommandLineFlagInfo("snapshotCloneAddr", &info) &&
-                                                            info.is_default) {
-            conf->GetStringValue("snapshotCloneAddr", &FLAGS_snapshotCloneAddr);
-        }
-        if (GetCommandLineFlagInfo("snapshotCloneDummyPort", &info) &&
-                                                            info.is_default) {
-            conf->GetStringValue("snapshotCloneDummyPort",
-                                            &FLAGS_snapshotCloneDummyPort);
-        }
+    google::CommandLineFlagInfo info;
+    if (GetCommandLineFlagInfo("mdsAddr", &info) && info.is_default) {
+        conf->GetStringValue("mdsAddr", &FLAGS_mdsAddr);
+    }
+    if (GetCommandLineFlagInfo("mdsDummyPort", &info) && info.is_default) {
+        conf->GetStringValue("mdsDummyPort", &FLAGS_mdsDummyPort);
+    }
+    if (GetCommandLineFlagInfo("etcdAddr", &info) && info.is_default) {
+        conf->GetStringValue("etcdAddr", &FLAGS_etcdAddr);
+    }
+    if (GetCommandLineFlagInfo("rpcTimeout", &info) && info.is_default) {
+        conf->GetUInt64Value("rpcTimeout", &FLAGS_rpcTimeout);
+    }
+    if (GetCommandLineFlagInfo("rpcRetryTimes", &info) && info.is_default) {
+        conf->GetUInt64Value("rpcRetryTimes", &FLAGS_rpcRetryTimes);
+    }
+    if (GetCommandLineFlagInfo("rpcConcurrentNum", &info) &&
+                                                    info.is_default) {
+        conf->GetUInt64Value("rpcConcurrentNum", &FLAGS_rpcConcurrentNum);
+    }
+    if (GetCommandLineFlagInfo("snapshotCloneAddr", &info) &&
+                                                        info.is_default) {
+        conf->GetStringValue("snapshotCloneAddr", &FLAGS_snapshotCloneAddr);
+    }
+    if (GetCommandLineFlagInfo("snapshotCloneDummyPort", &info) &&
+                                                        info.is_default) {
+        conf->GetStringValue("snapshotCloneDummyPort",
+                                        &FLAGS_snapshotCloneDummyPort);
+    }
+
+    if (GetCommandLineFlagInfo("userName", &info) &&
+        info.is_default) {
+        conf->GetStringValue("rootUserName", &FLAGS_userName);
+    }
+
+    if (GetCommandLineFlagInfo("password", &info) &&
+        info.is_default) {
+        conf->GetStringValue("rootUserPassword", &FLAGS_password);
     }
 }
 
+bool LoadRootUserNameAndPassword(curve::common::Configuration* conf) {
+    bool rc = conf->GetStringValue("rootUserName", &curve::tool::rootUserName);
+    if (!rc) {
+        std::cerr << "Missing rootUserName in '" << FLAGS_confPath << "'\n";
+        return false;
+    }
+
+    rc = conf->GetStringValue("rootUserPassword",
+                              &curve::tool::rootUserPassword);
+    if (!rc) {
+        std::cerr << "Missing rootUserPassword in '" << FLAGS_confPath << "'\n";
+        return false;
+    }
+
+    return true;
+}
 
 int main(int argc, char** argv) {
-    gflags::SetUsageMessage(kHelpStr);
+    google::SetUsageMessage(kHelpStr);
     google::ParseCommandLineFlags(&argc, &argv, true);
     google::InitGoogleLogging(argv[0]);
 
@@ -117,7 +158,16 @@ int main(int argc, char** argv) {
     std::string confPath = FLAGS_confPath.c_str();
     curve::common::Configuration conf;
     conf.SetConfigPath(confPath);
+    if (!conf.LoadConfig()) {
+        return -1;
+    }
+
+    if (!LoadRootUserNameAndPassword(&conf)) {
+        return -1;
+    }
+
     UpdateFlagsFromConf(&conf);
+
     // 关掉健康检查，否则Not Connect to的时候重试没有意义
     brpc::FLAGS_health_check_interval = -1;
     auto curveTool = curve::tool::CurveToolFactory::GenerateCurveTool(command);

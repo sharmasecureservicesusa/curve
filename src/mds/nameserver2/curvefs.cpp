@@ -22,6 +22,7 @@
 
 #include "src/mds/nameserver2/curvefs.h"
 #include <glog/logging.h>
+#include <google/protobuf/util/message_differencer.h>
 #include <memory>
 #include <chrono>    //NOLINT
 #include <set>
@@ -35,13 +36,47 @@
 #include "src/mds/nameserver2/helper/namespace_helper.h"
 #include "src/common/math_util.h"
 
+#include "absl/strings/match.h"
+
 using curve::common::TimeUtility;
+using curve::common::kDefaultPoolsetName;
 using curve::mds::topology::LogicalPool;
 using curve::mds::topology::LogicalPoolIdType;
+using curve::mds::topology::PhysicalPool;
+using curve::mds::topology::PhysicalPoolIdType;
 using curve::mds::topology::CopySetIdType;
+using curve::mds::topology::ChunkServer;
+using curve::mds::topology::ChunkServerStatus;
+using curve::mds::topology::OnlineState;
+using curve::mds::topology::Poolset;
 
 namespace curve {
 namespace mds {
+
+ClientInfo EndPointToClientInfo(const butil::EndPoint& ep) {
+    ClientInfo info;
+    info.set_ip(butil::ip2str(ep.ip).c_str());
+    info.set_port(ep.port);
+
+    return info;
+}
+
+inline bool CurveFS::CheckSegmentOffset(const FileInfo& fileInfo,
+                                        uint64_t offset) const {
+    if (offset % fileInfo.segmentsize() != 0) {
+        LOG(ERROR) << "offset not align with segment, offset = " << offset
+                   << ", file segmentsize = " << fileInfo.segmentsize();
+        return false;
+    }
+
+    if (offset + fileInfo.segmentsize() > fileInfo.length()) {
+        LOG(ERROR) << "bigger than file length";
+        return false;
+    }
+
+    return true;
+}
+
 bool CurveFS::InitRecycleBinDir() {
     FileInfo recyclebinFileInfo;
 
@@ -109,6 +144,7 @@ bool CurveFS::Init(std::shared_ptr<NameServerStorage> storage,
     maxFileLength_ = curveFSOptions.maxFileLength;
     topology_ = topology;
     snapshotCloneClient_ = snapshotCloneClient;
+    poolsetRules_ = curveFSOptions.poolsetRules;
 
     InitRootFile();
     bool ret = InitRecycleBinDir();
@@ -213,10 +249,13 @@ StatusCode CurveFS::SnapShotFile(const FileInfo * origFileInfo,
     }
 }
 
-StatusCode CurveFS::CreateFile(const std::string & fileName,
+StatusCode CurveFS::CreateFile(const std::string& fileName,
+                               std::string poolset,
                                const std::string& owner,
-                               FileType filetype, uint64_t length,
-                               uint64_t stripeUnit, uint64_t stripeCount) {
+                               FileType filetype,
+                               uint64_t length,
+                               uint64_t stripeUnit,
+                               uint64_t stripeCount) {
     FileInfo parentFileInfo;
     std::string lastEntry;
 
@@ -229,6 +268,11 @@ StatusCode CurveFS::CreateFile(const std::string & fileName,
 
     // check param
     if (filetype == FileType::INODE_PAGEFILE) {
+        StatusCode retCode = CheckOrAssignPoolset(fileName, &poolset);
+        if (retCode != StatusCode::kOK) {
+            return retCode;
+        }
+
         if  (length < minFileLength_) {
             LOG(ERROR) << "file Length < MinFileLength " << minFileLength_
                        << ", length = " << length;
@@ -251,7 +295,25 @@ StatusCode CurveFS::CreateFile(const std::string & fileName,
         }
     }
 
-    auto ret = CheckStripeParam(stripeUnit, stripeCount);
+    std::vector<PoolIdType> logicalPools =
+                topology_->GetLogicalPoolInCluster();
+    std::map<PoolIdType, double> remianingSpace;
+    uint64_t allRemianingSpace = 0;
+
+    chunkSegAllocator_->GetRemainingSpaceInLogicalPool(logicalPools,
+                                &remianingSpace, poolset);
+
+    for (auto it = remianingSpace.begin(); it != remianingSpace.end(); it++) {
+        allRemianingSpace +=it->second;
+    }
+    if (allRemianingSpace < length) {
+        LOG(ERROR) << "CreateFile file length > LeftSize, fileName = "
+                    << fileName << ", length = " << length;
+        return StatusCode::kFileLengthNotSupported;
+    }
+
+    auto ret = CheckStripeParam(defaultSegmentSize_, defaultChunkSize_,
+                                stripeUnit, stripeCount);
     if (ret != StatusCode::kOK) {
         return ret;
     }
@@ -280,6 +342,7 @@ StatusCode CurveFS::CreateFile(const std::string & fileName,
 
         fileInfo.set_id(inodeID);
         fileInfo.set_filename(lastEntry);
+        fileInfo.set_poolset(poolset);
         fileInfo.set_parentid(parentFileInfo.id());
         fileInfo.set_filetype(filetype);
         fileInfo.set_owner(owner);
@@ -291,9 +354,13 @@ StatusCode CurveFS::CreateFile(const std::string & fileName,
         fileInfo.set_filestatus(FileStatus::kFileCreated);
         fileInfo.set_stripeunit(stripeUnit);
         fileInfo.set_stripecount(stripeCount);
+        fileInfo.set_blocksize(g_block_size);
 
-        fileInfo.set_allocated_throttleparams(
-            new FileThrottleParams(GenerateThrottleParams(length)));
+        if (filetype == FileType::INODE_PAGEFILE) {
+            fileInfo.set_allocated_throttleparams(
+                new FileThrottleParams(GenerateDefaultThrottleParams(length)));
+        }
+
         ret = PutFile(fileInfo);
         return ret;
     }
@@ -402,6 +469,7 @@ StatusCode CurveFS::GetAllocatedSize(const std::string& fileName,
 StatusCode CurveFS::GetFileAllocSize(const std::string& fileName,
                                      const FileInfo& fileInfo,
                                      AllocatedSize* allocSize) {
+    (void)fileName;
     std::vector<PageFileSegment> segments;
     auto listSegmentRet = storage_->ListSegment(fileInfo.id(), &segments);
 
@@ -419,6 +487,7 @@ StatusCode CurveFS::GetFileAllocSize(const std::string& fileName,
 StatusCode CurveFS::GetDirAllocSize(const std::string& fileName,
                                     const FileInfo& fileInfo,
                                     AllocatedSize* allocSize) {
+    (void)fileInfo;
     std::vector<FileInfo> files;
     StatusCode ret = ReadDir(fileName, &files);
     if (ret != StatusCode::kOK) {
@@ -545,7 +614,7 @@ StatusCode CurveFS::IsSnapshotAllowed(const std::string &fileName) {
 
     // the client version satisfies the conditions
     std::string clientVersion;
-    bool exist = fileRecordManager_->GetFileClientVersion(
+    bool exist = fileRecordManager_->GetMinimumFileClientVersion(
         fileName, &clientVersion);
     if (!exist) {
         return StatusCode::kOK;
@@ -646,10 +715,13 @@ StatusCode CurveFS::DeleteFile(const std::string & filename, uint64_t fileId,
         if (deleteForce == false) {
             // move the file to the recycle bin
             FileInfo recycleFileInfo;
+            uint64_t now = ::curve::common::TimeUtility::GetTimeofDaySec();
             recycleFileInfo.CopyFrom(fileInfo);
             recycleFileInfo.set_parentid(RECYCLEBININODEID);
-            recycleFileInfo.set_filename(fileInfo.filename() + "-" +
-                std::to_string(recycleFileInfo.id()));
+            // filename: file-14376-1620453738
+            recycleFileInfo.set_filename(fileInfo.filename()
+                                         + "-" + std::to_string(fileInfo.id())
+                                         + "-" + std::to_string(now));
             recycleFileInfo.set_originalfullpathname(filename);
 
             StoreStatus ret1 =
@@ -715,6 +787,28 @@ StatusCode CurveFS::DeleteFile(const std::string & filename, uint64_t fileId,
                    << ", fileType = " << fileInfo.filetype();
         return kNotSupported;
     }
+}
+
+StatusCode CurveFS::CheckOrAssignPoolset(const std::string& filename,
+                                         std::string* poolset) const {
+    const auto names = topology_->GetPoolsetNameInCluster();
+    if (names.empty()) {
+        LOG(WARNING) << "Cluster doesn't have poolsets";
+        return StatusCode::kPoolsetNotExist;
+    }
+
+    if (poolset->empty()) {
+        *poolset = SelectPoolsetByRules(filename, poolsetRules_);
+        LOG(INFO) << "Poolset is empty, set to: " << *poolset;
+    }
+
+    auto it = std::find(names.begin(), names.end(), *poolset);
+    if (it == names.end()) {
+        LOG(WARNING) << "Poolset `" << *poolset << "` not found";
+        return StatusCode::kPoolsetNotExist;
+    }
+
+    return StatusCode::kOK;
 }
 
 StatusCode CurveFS::RecoverFile(const std::string & originFileName,
@@ -789,6 +883,64 @@ StatusCode CurveFS::RecoverFile(const std::string & originFileName,
     return StatusCode::kOK;
 }
 
+StatusCode CurveFS::IncreaseFileEpoch(const std::string &filename,
+    FileInfo *fileInfo,
+    ::google::protobuf::RepeatedPtrField<ChunkServerLocation> *cslocs) {
+    assert(fileInfo != nullptr);
+    assert(cslocs != nullptr);
+    std::string lastEntry;
+    FileInfo parentFileInfo;
+    auto ret = WalkPath(filename, &parentFileInfo, &lastEntry);
+    if (ret != StatusCode::kOK) {
+        if (ret == StatusCode::kNotDirectory) {
+            return StatusCode::kFileNotExists;
+        }
+        return ret;
+    } else {
+        if (lastEntry.empty()) {
+            LOG(ERROR) << "IncreaseFileEpoch found a directory"
+                       << ", filename: " << filename;
+            return StatusCode::kParaError;
+        }
+        ret = LookUpFile(parentFileInfo, lastEntry, fileInfo);
+        if (ret != StatusCode::kOK) {
+            LOG(ERROR) << "LookUpFile failed, ret: " << ret
+                       << ", filename: " << filename;
+            return ret;
+        }
+        if (fileInfo->has_epoch()) {
+            uint64_t old = fileInfo->epoch();
+            fileInfo->set_epoch(++old);
+        } else {
+            fileInfo->set_epoch(1);
+        }
+        ret = PutFile(*fileInfo);
+        if (ret != StatusCode::kOK) {
+            LOG(ERROR) << "Put File faied, ret: " << ret
+                       << ", filename: " << filename;
+            return ret;
+        }
+
+        // add chunkserver locations
+        std::vector<ChunkServerIdType> chunkserverlist =
+            topology_->GetChunkServerInCluster(
+                [] (const ChunkServer &cs) {
+                    return cs.GetStatus() != ChunkServerStatus::RETIRED;
+                });
+        for (auto &id : chunkserverlist) {
+            ChunkServer cs;
+            if (topology_->GetChunkServer(id, &cs)) {
+                ChunkServerLocation *lc = cslocs->Add();
+                lc->set_chunkserverid(id);
+                lc->set_hostip(cs.GetHostIp());
+                lc->set_port(cs.GetPort());
+                lc->set_externalip(cs.GetExternalHostIp());
+            }
+        }
+        return StatusCode::kOK;
+    }
+}
+
 // TODO(hzsunjianliang): CheckNormalFileDeleteStatus?
 
 StatusCode CurveFS::ReadDir(const std::string & dirname,
@@ -850,10 +1002,11 @@ StatusCode CurveFS::CheckFileCanChange(const std::string &fileName,
         return StatusCode::kNotSupported;
     }
 
-    ClientIpPortType mountPoint;
-    if (fileRecordManager_->FindFileMountPoint(fileName, &mountPoint)) {
-        LOG(WARNING) << fileName << " is mounting on " << mountPoint.first
-                     << ":" << mountPoint.second;
+    std::vector<butil::EndPoint> endPoints;
+    if (fileRecordManager_->FindFileMountPoint(fileName, &endPoints) &&
+        !endPoints.empty()) {
+        LOG(WARNING) << fileName << " has " << endPoints.size()
+                     << " mount points";
         return StatusCode::kFileOccupied;
     }
 
@@ -1034,7 +1187,16 @@ StatusCode CurveFS::ExtendFile(const std::string &filename,
                       << fileInfo.segmentsize();
             return   StatusCode::kExtentUnitError;
         }
+
+        const uint64_t oldLength =  fileInfo.length();
         fileInfo.set_length(newLength);
+
+        if (fileInfo.has_throttleparams() &&
+            IsDefaultThrottleParams(fileInfo.throttleparams(), oldLength)) {
+            fileInfo.set_allocated_throttleparams(new FileThrottleParams(
+                GenerateDefaultThrottleParams(newLength)));
+        }
+
         return PutFile(fileInfo);
     }
 }
@@ -1131,8 +1293,11 @@ StatusCode CurveFS::GetOrAllocateSegment(const std::string & filename,
         } else {
             // TODO(hzsunjianliang): check the user and define the logical pool
             auto ifok = chunkSegAllocator_->AllocateChunkSegment(
-                            fileInfo.filetype(), fileInfo.segmentsize(),
-                            fileInfo.chunksize(), offset, segment);
+                    fileInfo.filetype(), fileInfo.segmentsize(),
+                    fileInfo.chunksize(),
+                    fileInfo.has_poolset() ? fileInfo.poolset()
+                                           : kDefaultPoolsetName,
+                    offset, segment);
             if (ifok == false) {
                 LOG(ERROR) << "AllocateChunkSegment error";
                 return StatusCode::kSegmentAllocateError;
@@ -1158,6 +1323,74 @@ StatusCode CurveFS::GetOrAllocateSegment(const std::string & filename,
     }  else {
         return StatusCode::KInternalError;
     }
+}
+
+StatusCode CurveFS::DeAllocateSegment(const std::string& fileName,
+                                      uint64_t offset) {
+    FileInfo fileInfo;
+    auto ret = GetFileInfo(fileName, &fileInfo);
+    if (ret != StatusCode::kOK) {
+        LOG(ERROR) << "get source file error, errCode = " << ret;
+        return ret;
+    }
+
+    if (fileInfo.filetype() != FileType::INODE_PAGEFILE) {
+        LOG(ERROR) << "Only PAGEFILE support discard, filename = " << fileName
+                   << ", offset = " << offset;
+        return StatusCode::kNotSupported;
+    }
+
+    if (CheckSegmentOffset(fileInfo, offset) == false) {
+        LOG(ERROR) << "DeAllocateSegment check offset failed, filename = "
+                   << fileName << ", offset = " << offset;
+        return StatusCode::kParaError;
+    }
+
+    if (fileInfo.filestatus() == FileStatus::kFileBeingCloned) {
+        LOG(WARNING)
+            << "DeAllocateSegment failed, file is being cloned, filename = "
+            << fileName << ", offset = " << offset;
+        return StatusCode::kNotSupported;
+    }
+
+    PageFileSegment segment;
+    auto storeRet = storage_->GetSegment(fileInfo.id(), offset, &segment);
+    if (StoreStatus::KeyNotExist == storeRet) {
+        LOG(WARNING) << "DeAllocateSegment segment not exist, filename = "
+                     << fileName << ", offset = " << offset;
+        return StatusCode::kSegmentNotAllocated;
+    }
+
+    if (segment.startoffset() != offset) {
+        LOG(ERROR)
+            << "DeAllocateSegment check offset failed, segment startoffset = "
+            << segment.startoffset() << ", request offset = " << offset
+            << ", filename = " << fileName;
+        return StatusCode::kParaError;
+    }
+
+    std::vector<FileInfo> snapShotFiles;
+    if (storage_->ListSnapshotFile(fileInfo.id(), fileInfo.id() + 1,
+                                   &snapShotFiles) != StoreStatus::OK) {
+        LOG(WARNING) << fileName << " list snapshot failed";
+        return StatusCode::kStorageError;
+    }
+
+    if (!snapShotFiles.empty()) {
+        LOG(WARNING) << fileName
+                     << " exist snapshot, num = " << snapShotFiles.size();
+        return StatusCode::kFileUnderSnapShot;
+    }
+
+    storeRet = storage_->DiscardSegment(fileInfo, segment);
+    if (storeRet != StoreStatus::OK) {
+        LOG(WARNING) << "Storage CleanSegment return error, filename = "
+                   << fileName << ", offset = " << offset
+                   << ", error = " << storeRet;
+        return StatusCode::kStorageError;
+    }
+
+    return StatusCode::kOK;
 }
 
 StatusCode CurveFS::CreateSnapShotFile(const std::string &fileName,
@@ -1499,8 +1732,6 @@ StatusCode CurveFS::OpenFile(const std::string &fileName,
         return ret;
     }
 
-    LOG(INFO) << "FileInfo, " << fileInfo->DebugString();
-
     if (fileInfo->filetype() != FileType::INODE_PAGEFILE) {
         LOG(ERROR) << "OpenFile file type not support, fileName = " << fileName
                    << ", clientIP = " << clientIP
@@ -1515,11 +1746,17 @@ StatusCode CurveFS::OpenFile(const std::string &fileName,
         return ListCloneSourceFileSegments(fileInfo, cloneSourceSegment);
     }
 
+    if (!fileInfo->blocksize()) {
+        fileInfo->set_blocksize(g_block_size);
+    }
+
     return StatusCode::kOK;
 }
 
 StatusCode CurveFS::CloseFile(const std::string &fileName,
-                              const std::string &sessionID) {
+                              const std::string &sessionID,
+                              const std::string &clientIP,
+                              uint32_t clientPort) {
     // check the existence of the file
     FileInfo  fileInfo;
     StatusCode ret;
@@ -1539,7 +1776,7 @@ StatusCode CurveFS::CloseFile(const std::string &fileName,
     }
 
     // remove file record
-    fileRecordManager_->RemoveFileRecord(fileName);
+    fileRecordManager_->RemoveFileRecord(fileName, clientIP, clientPort);
 
     return StatusCode::kOK;
 }
@@ -1593,6 +1830,7 @@ StatusCode CurveFS::CreateCloneFile(const std::string &fileName,
                             ChunkSizeType chunksize,
                             uint64_t stripeUnit,
                             uint64_t stripeCount,
+                            std::string poolset,
                             FileInfo *retFileInfo,
                             const std::string & cloneSource,
                             uint64_t cloneLength) {
@@ -1610,7 +1848,13 @@ StatusCode CurveFS::CreateCloneFile(const std::string &fileName,
         return StatusCode::kParaError;
     }
 
-    auto ret = CheckStripeParam(stripeUnit, stripeCount);
+    auto ret = CheckStripeParam(defaultSegmentSize_, defaultChunkSize_,
+                                stripeUnit, stripeCount);
+    if (ret != StatusCode::kOK) {
+        return ret;
+    }
+
+    ret = CheckOrAssignPoolset(fileName, &poolset);
     if (ret != StatusCode::kOK) {
         return ret;
     }
@@ -1662,6 +1906,10 @@ StatusCode CurveFS::CreateCloneFile(const std::string &fileName,
         fileInfo.set_filestatus(FileStatus::kFileCloning);
         fileInfo.set_stripeunit(stripeUnit);
         fileInfo.set_stripecount(stripeCount);
+        fileInfo.set_poolset(poolset);
+
+        fileInfo.set_allocated_throttleparams(
+            new FileThrottleParams(GenerateDefaultThrottleParams(length)));
 
         ret = PutFile(fileInfo);
         if (ret == StatusCode::kOK && retFileInfo != nullptr) {
@@ -1759,6 +2007,7 @@ StatusCode CurveFS::CheckPathOwnerInternal(const std::string &filename,
                               const std::string &signature,
                               std::string *lastEntry,
                               uint64_t *parentID) {
+    (void)signature;
     std::vector<std::string> paths;
     ::curve::common::SplitString(filename, "/", &paths);
 
@@ -1920,15 +2169,17 @@ StatusCode CurveFS::CheckFileOwner(const std::string &filename,
                               const std::string &signature,
                               uint64_t date) {
     if (owner.empty()) {
-        LOG(ERROR) << "file owner is empty, filename = " << filename
-                   << ", owner = " << owner;
+        LOG(WARNING) << "file owner is empty, filename = " << filename
+                     << ", owner = " << owner;
         return StatusCode::kOwnerAuthFail;
     }
 
     StatusCode ret = StatusCode::kOwnerAuthFail;
 
     if (!CheckDate(date)) {
-        LOG(ERROR) << "check date fail, request is staled.";
+        LOG(WARNING)
+            << "check date fail, request is staled, request timestamp: "
+            << date;
         return ret;
     }
 
@@ -1937,8 +2188,8 @@ StatusCode CurveFS::CheckFileOwner(const std::string &filename,
     if (owner == GetRootOwner()) {
         ret = CheckSignature(owner, signature, date)
               ? StatusCode::kOK : StatusCode::kOwnerAuthFail;
-        LOG_IF(ERROR, ret == StatusCode::kOwnerAuthFail)
-              << "check root owner fail, signature auth fail.";
+        LOG_IF(WARNING, ret == StatusCode::kOwnerAuthFail)
+            << "check root owner fail, signature auth fail.";
         return ret;
     }
 
@@ -2012,6 +2263,23 @@ StatusCode CurveFS::CheckRecycleFileOwner(const std::string &filename,
     }
 }
 
+StatusCode CurveFS::CheckEpoch(const std::string &filename,
+                               uint64_t epoch) {
+    FileInfo fileInfo;
+    auto ret = GetFileInfo(filename, &fileInfo);
+    if (ret != StatusCode::kOK) {
+        LOG(INFO) << "get source file error, errCode = " << ret;
+        return  ret;
+    }
+    if (fileInfo.has_epoch() && fileInfo.epoch() > epoch) {
+        LOG(ERROR) << "Check Epoch Failed, fileInfo.epoch: "
+                   << fileInfo.epoch()
+                   << ", epoch: " << epoch;
+        return StatusCode::kEpochTooOld;
+    }
+    return StatusCode::kOK;
+}
+
 // kStaledRequestTimeIntervalUs represents the expiration time of the request
 // to prevent the request from being intercepted and played back
 bool CurveFS::CheckDate(uint64_t date) {
@@ -2034,14 +2302,11 @@ bool CurveFS::CheckSignature(const std::string& owner,
 
 StatusCode CurveFS::ListClient(bool listAllClient,
                                std::vector<ClientInfo>* clientInfos) {
-    std::set<ClientIpPortType> allClients = fileRecordManager_->ListAllClient();
+    (void)listAllClient;
+    std::set<butil::EndPoint> allClients = fileRecordManager_->ListAllClient();
 
-    for (const auto& c : allClients) {
-        ClientInfo info;
-        info.set_ip(c.first);
-        info.set_port(c.second);
-
-        clientInfos->emplace_back(std::move(info));
+    for (const auto &c : allClients) {
+        clientInfos->emplace_back(EndPointToClientInfo(c));
     }
 
     return StatusCode::kOK;
@@ -2147,15 +2412,16 @@ StatusCode CurveFS::ListCloneSourceFileSegments(
     return StatusCode::kOK;
 }
 
-StatusCode CurveFS::FindFileMountPoint(
-    const std::string& fileName,
-    ClientInfo* clientInfo) {
-    ClientIpPortType clientIpPort;
-    auto res = fileRecordManager_->FindFileMountPoint(fileName, &clientIpPort);
+StatusCode CurveFS::FindFileMountPoint(const std::string& fileName,
+                                       std::vector<ClientInfo>* clientInfos) {
+    std::vector<butil::EndPoint> mps;
+    auto res = fileRecordManager_->FindFileMountPoint(fileName, &mps);
 
     if (res) {
-        clientInfo->set_ip(clientIpPort.first);
-        clientInfo->set_port(clientIpPort.second);
+        clientInfos->reserve(mps.size());
+        for (auto& mp : mps) {
+            clientInfos->emplace_back(EndPointToClientInfo(mp));
+        }
         return StatusCode::kOK;
     }
 
@@ -2268,6 +2534,23 @@ StatusCode CurveFS::UpdateFileThrottleParams(const std::string& fileName,
     return PutFile(fileInfo);
 }
 
+StatusCode CurveFS::BuildEpochMap(::google::protobuf::Map<
+    ::google::protobuf::uint64, ::google::protobuf::uint64>  *epochMap) {
+    epochMap->clear();
+    std::vector<FileInfo> files;
+    StatusCode ret = ListAllFiles(ROOTINODEID, &files);
+    if (ret != StatusCode::kOK) {
+        LOG(ERROR) << "List all files in root directory fail";
+        return ret;
+    }
+    for (const auto& file : files) {
+        if (file.has_epoch()) {
+            epochMap->insert({file.id(), file.epoch()});
+        }
+    }
+    return ret;
+}
+
 uint64_t CurveFS::GetOpenFileNum() {
     if (fileRecordManager_ == nullptr) {
         return 0;
@@ -2292,44 +2575,67 @@ uint64_t CurveFS::GetMaxFileLength() {
     return maxFileLength_;
 }
 
-StatusCode CurveFS::CheckStripeParam(uint64_t stripeUnit,
-                           uint64_t stripeCount) {
-    if ((stripeUnit == 0) && (stripeCount == 0 )) {
+uint32_t CurveFS::GetBlockSize() const {
+    return g_block_size;
+}
+
+StatusCode CheckStripeParam(uint64_t segmentSize,
+                            uint64_t chunkSize,
+                            uint64_t stripeUnit,
+                            uint64_t stripeCount) {
+    if ((stripeUnit == 0) && (stripeCount == 0)) {
         return StatusCode::kOK;
     }
 
-    if ((stripeUnit && !stripeCount) ||
-    (!stripeUnit && stripeCount)) {
-        LOG(ERROR) << "can't just one is zero. stripeUnit:"
-        << stripeUnit << ",stripeCount:" << stripeCount;
+    if ((stripeUnit && !stripeCount) || (!stripeUnit && stripeCount)) {
+        LOG(WARNING) << "stripe unit/count should specify both or neither, "
+                        "stripe unit: "
+                     << stripeUnit << ", stripe count: " << stripeCount;
         return StatusCode::kParaError;
     }
 
-    if (stripeUnit > defaultChunkSize_) {
-        LOG(ERROR) << "stripeUnit more than chunksize.stripeUnit:"
-                                                   << stripeUnit;
+    if (stripeUnit > chunkSize) {
+        LOG(WARNING) << "stripe unit cannot exceed chunk size, stripe unit: "
+                     << stripeUnit << ", chunk size: " << chunkSize;
         return StatusCode::kParaError;
     }
 
-    if ((defaultChunkSize_ % stripeUnit != 0) ||
-                 (defaultChunkSize_ % stripeCount != 0)) {
-        LOG(ERROR) << "is not divisible by chunksize. stripeUnit:"
-           << stripeUnit << ",stripeCount:" << stripeCount;
+    if ((chunkSize % stripeUnit != 0) || (chunkSize % stripeCount != 0)) {
+        LOG(WARNING) << "stripe unit/count is not divisible by chunksize. "
+                        "stripe unit: "
+                     << stripeUnit << ", stripe count: " << stripeCount
+                     << ", chunk size: " << chunkSize;
         return StatusCode::kParaError;
     }
 
-     // chunkserver check req offset and len align as 4k,
-     // such as ChunkServiceImpl::CheckRequestOffsetAndLength
+    // chunkserver check req offset and len align as 4k,
+    // such as ChunkServiceImpl::CheckRequestOffsetAndLength
     if (stripeUnit % 4096 != 0) {
-        LOG(ERROR) << "stripeUnit is not aligned as 4k. stripeUnit:"
-           << stripeUnit << ",stripeCount:" << stripeCount;
+        LOG(WARNING) << "stripe unit is not aligned as 4k, stripe unit:"
+                     << stripeUnit;
+        return StatusCode::kParaError;
+    }
+
+    // constrains stripe in one segment
+    if (stripeCount > (segmentSize / chunkSize)) {
+        LOG(WARNING) << "stripe count is too large, maximum is "
+                     << (segmentSize / chunkSize) << ", current stripe count: "
+                     << stripeCount;
+        return StatusCode::kParaError;
+    }
+
+    if (stripeCount == 1 && stripeUnit != chunkSize) {
+        LOG(WARNING) << "when stripe count is 1, stripe unit must equals to "
+                        "chunk size, current stripe unit: "
+                     << stripeUnit << ", chunk size: " << chunkSize;
         return StatusCode::kParaError;
     }
 
     return StatusCode::kOK;
 }
 
-FileThrottleParams CurveFS::GenerateThrottleParams(uint64_t length) const {
+FileThrottleParams CurveFS::GenerateDefaultThrottleParams(
+    uint64_t length) const {
     FileThrottleParams params;
 
     ThrottleParams iopsTotal;
@@ -2354,7 +2660,47 @@ FileThrottleParams CurveFS::GenerateThrottleParams(uint64_t length) const {
     return params;
 }
 
+bool CurveFS::IsDefaultThrottleParams(const FileThrottleParams &params,
+                                      uint64_t length) const {
+    auto defaultParams = GenerateDefaultThrottleParams(length);
+    const auto defaultSize = defaultParams.throttleparams_size();
+    const auto paramsSize = params.throttleparams_size();
+
+    if (defaultSize != paramsSize) {
+        return false;
+    }
+
+    for (int i = 0; i < defaultSize; ++i) {
+        for (int j = 0; j < paramsSize; ++j) {
+            const auto& d = defaultParams.throttleparams()[i];
+            const auto& p = params.throttleparams()[j];
+
+            if (d.type() == p.type() &&
+                !::google::protobuf::util::MessageDifferencer::Equals(d, p)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 CurveFS &kCurveFS = CurveFS::GetInstance();
+
+int ChunkServerRegistInfoBuilderImpl::BuildEpochMap(::google::protobuf::Map<
+    ::google::protobuf::uint64,
+    ::google::protobuf::uint64> *epochMap) {
+    if (cfs_ == nullptr) {
+        return -1;
+    }
+    StatusCode ret = cfs_->BuildEpochMap(epochMap);
+    if (ret != StatusCode::kOK) {
+        LOG(ERROR) << "BuildEpochMap failed, statusCode: " << ret
+                   << ", StatusCode_Name: " << StatusCode_Name(ret);
+        return -1;
+    }
+    return 0;
+}
 
 uint64_t GetOpenFileNum(void *varg) {
     CurveFS *curveFs = reinterpret_cast<CurveFS *>(varg);
@@ -2364,5 +2710,29 @@ uint64_t GetOpenFileNum(void *varg) {
 bvar::PassiveStatus<uint64_t> g_open_file_num_bvar(
                         CURVE_MDS_CURVEFS_METRIC_PREFIX, "open_file_num",
                         GetOpenFileNum, &kCurveFS);
+
+std::string SelectPoolsetByRules(
+        const std::string& filename,
+        const std::map<std::string, std::string>& rules) {
+    if (rules.empty()) {
+        return kDefaultPoolsetName;
+    }
+
+    // using reverse order, so that we support subdir rules
+    //
+    // for example
+    //   /A/    -> poolset1
+    //   /A/B/  -> poolset2
+    //
+    // if filename is /A/B/C, then we select `poolset2`
+    for (auto it = rules.rbegin(); it != rules.rend(); ++it) {
+        if (absl::StartsWith(filename, it->first)) {
+            return it->second;
+        }
+    }
+
+    return kDefaultPoolsetName;
+}
+
 }   // namespace mds
 }   // namespace curve

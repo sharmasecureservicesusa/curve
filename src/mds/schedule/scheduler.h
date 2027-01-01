@@ -27,13 +27,18 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <unordered_map>
 #include <memory>
 #include <set>
 #include "src/mds/schedule/schedule_define.h"
 #include "src/mds/schedule/topoAdapter.h"
 #include "src/mds/schedule/operatorController.h"
 #include "src/mds/topology/topology.h"
+#include "src/mds/schedule/operator.h"
 
+namespace curve {
+namespace mds {
+namespace schedule {
 using ::curve::mds::topology::UNINTIALIZE_ID;
 using ::curve::mds::topology::LogicalPoolIdType;
 using ::curve::mds::topology::PhysicalPoolIdType;
@@ -41,11 +46,6 @@ using ::curve::mds::topology::ZoneIdType;
 using ::curve::mds::topology::ServerIdType;
 using ::curve::mds::topology::ChunkServerIdType;
 using ::curve::mds::topology::CopySetIdType;
-
-
-namespace curve {
-namespace mds {
-namespace schedule {
 
 struct LeaderStatInLogicalPool {
     // id of current leader
@@ -76,6 +76,7 @@ class Scheduler {
         removeTimeSec_ = opt.removePeerTimeLimitSec;
         changeTimeSec_ = opt.changePeerTimeLimitSec;
         addTimeSec_ = opt.addPeerTimeLimitSec;
+        scanTimeSec_ = opt.scanPeerTimeLimitSec;
         scatterWidthRangePerent_ = opt.scatterWithRangePerent;
     }
 
@@ -153,6 +154,8 @@ class Scheduler {
     int removeTimeSec_;
     // maximum estimated time for changing peer, alarm if exceeded
     int changeTimeSec_;
+    // maximum estimated time for start/cancel scan peer, alarm if exceeded
+    int scanTimeSec_;
 };
 
 // scheduler for balancing copyset number and chunkserver scatter width
@@ -171,7 +174,7 @@ class CopySetScheduler : public Scheduler {
      * @brief Schedule Generating operator according to
      *        the condition of the cluster
      *
-     * @return chunkserver to add, a value for POC
+     * @return operator num generated
      */
     int Schedule() override;
 
@@ -244,6 +247,36 @@ class CopySetScheduler : public Scheduler {
      *         false if any of it does not
      */
     bool CopySetSatisfiyBasicMigrationCond(const CopySetInfo &info);
+
+    /**
+     * @brief migrate one copyset between online & no pendding chunkservers
+     *
+     * @param[in] distribute Copyset on every online && no pendding chunkserver
+     *
+     * @return Source node of the migration
+     */
+    int NormalCopySetSchedule(const std::map<ChunkServerIdType,
+                                    std::vector<CopySetInfo>> &distribute);
+
+    /**
+     * @brief migrate one copyset from online && pendding chunkserver to
+     *        other healty chunkserver
+     * @param[in] distribute Copyset on every online && pendding chunkserver
+     * @return migrate copyset num
+     */
+    int PenddingCopySetSchedule(const std::map<ChunkServerIdType,
+                                    std::vector<CopySetInfo>> &distribute);
+
+    /**
+     * @brief add op to opController and create copyset at chunkserver
+     * @param[in] op the oprator to add to opController
+     * @param[in] choose the copyset need to schedule
+     * @param[in] target the chunkserver want to add to this copyset
+     * @return return true if sucess, retrun false if not
+     */
+    bool AddOperatorAndCreateCopyset(const Operator &op,
+                                     const CopySetInfo &choose,
+                                     const ChunkServerIdType &target);
 
  private:
     // Running interval of CopySetScheduler
@@ -521,6 +554,107 @@ class RapidLeaderScheduler : public Scheduler {
 
  private:
     PoolIdType lpoolId_;
+};
+
+class ScanScheduler : public Scheduler {
+ public:
+    using CopySetInfos = std::vector<CopySetInfo>;
+    using Selected = std::unordered_map<ChunkServerIdType, int>;
+
+ public:
+    ScanScheduler(
+        const ScheduleOption &opt,
+        const std::shared_ptr<TopoAdapter> &topo,
+        const std::shared_ptr<OperatorController> &opController)
+        : Scheduler(opt, topo, opController) {
+        runInterval_ = opt.scanSchedulerIntervalSec;
+        scanStartHour_ = opt.scanStartHour;
+        scanEndHour_ = opt.scanEndHour;
+        scanIntervalSec_ = opt.scanIntervalSec;
+        scanConcurrentPerPool_ = opt.scanConcurrentPerPool;
+        scanConcurrentPerChunkserver_ = opt.scanConcurrentPerChunkserver;
+    }
+
+    /**
+     * @brief Schedule Generate operators according to the status of the cluster
+     * @return number of operators generated
+     */
+    int Schedule() override;
+
+    /**
+     * @brief Get running interval of ScanScheduler
+     * @return time interval
+     */
+    int64_t GetRunningInterval() override;
+
+ private:
+    /**
+     * @brief Check whether the specify copyset is start/ready to scan
+     * @param[in] copysetInfo the specify copyset
+     * @return true if the copyset is start/ready to scan, else return false
+     */
+    bool StartOrReadyToScan(const CopySetInfo& copysetInfo);
+
+    /**
+     * @brief Select copysets to start scan
+     * @param[in] copysetInfos copysets to be selected
+     * @param[in] count the number of copysets should be selected
+     * @param[in] selected the selected chunkserver id
+     * @param[out] copysets2start the selected copysets
+     */
+    void SelectCopysetsToStartScan(CopySetInfos* copysetInfos,
+                                   int count,
+                                   Selected* selected,
+                                   CopySetInfos* copysets2start);
+
+    /**
+     * @brief Select copysets to cancel scan
+     * @param[in] copysetInfos copysets to be selected
+     * @param[in] count the number of copysets should be selected
+     * @param[out] copysets2cancel the selected copysets
+     */
+    void SelectCopysetsToCancelScan(CopySetInfos* copysetInfos,
+                                    int count,
+                                    CopySetInfos* copysets2cancel);
+
+    /**
+     * @brief Select copysets to start/cancel scan
+     * @param[in] copysetInfos copysets to be selected
+     * @param[out] copysets2start the selected copysets to start scan
+     * @param[out] copysets2cancel the selected copysets to cancel scan
+     */
+    void SelectCopysetsForScan(const CopySetInfos& copysetInfos,
+                               CopySetInfos* copysets2start,
+                               CopySetInfos* copysets2cancel);
+
+    /**
+     * @brief Generate operator for the specify copysets
+     * @param[in] copysetInfos copysets need to generate operator
+     * @param[in] opType operator type, support
+     *            (ConfigChangeType::[START|CANCEL]_SCAN_PEER)
+     * @return the number of operators generated
+     */
+    int GenScanOperator(const CopySetInfos& copysetInfos,
+                        ConfigChangeType opType);
+
+ private:
+    // scan scheduler run interval
+    uint32_t runInterval_;
+
+    // scan start hour in one day ([0-23])
+    uint32_t scanStartHour_;
+
+    // scan end hour in one day ([0-23])
+    uint32_t scanEndHour_;
+
+    // scan interval for the same copyset (seconds)
+    uint32_t scanIntervalSec_;
+
+    // maximum number of scan copysets at the same time for every logical pool
+    uint32_t scanConcurrentPerPool_;
+
+    // maximum number of scan copysets at the same time for every chunkserver
+    uint32_t scanConcurrentPerChunkserver_;
 };
 
 }  // namespace schedule

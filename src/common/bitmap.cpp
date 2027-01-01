@@ -23,10 +23,22 @@
 #include <glog/logging.h>
 #include <memory.h>
 #include <utility>
+#include <string>
 #include "src/common/bitmap.h"
 
 namespace curve {
 namespace common {
+
+std::string BitRangeVecToString(const std::vector<BitRange> &ranges) {
+    std::stringstream ss;
+    for (uint32_t i = 0; i < ranges.size(); ++i) {
+        if (i != 0) {
+            ss <<  ", ";
+        }
+        ss << "(" << ranges[i].beginIndex << "," << ranges[i].endIndex << ")";
+    }
+    return ss.str();
+}
 
 const uint32_t Bitmap::NO_POS = 0xFFFFFFFF;
 
@@ -45,6 +57,23 @@ Bitmap::Bitmap(uint32_t bits, const char* bitmap) : bits_(bits) {
         memcpy(bitmap_, bitmap, count);
     } else {
         memset(bitmap_, 0, count);
+    }
+}
+
+Bitmap::Bitmap(uint32_t bits, char* bitmap, bool transfer) : bits_(bits) {
+    int count = unitCount();
+
+    if (!transfer) {
+        bitmap_ = new(std::nothrow) char[count];
+        CHECK(bitmap_ != nullptr) << "allocate bitmap failed.";
+        if (bitmap != nullptr) {
+            memcpy(bitmap_, bitmap, count);
+        } else {
+            memset(bitmap_, 0, count);
+        }
+    } else {
+        bitmap_ = bitmap;
+        CHECK(bitmap_ != nullptr) << "transfer bitmap with nullptr is invalid";
     }
 }
 
@@ -75,6 +104,20 @@ Bitmap& Bitmap::operator = (const Bitmap& bitmap) {
     return *this;
 }
 
+Bitmap::Bitmap(Bitmap&& other) noexcept
+    : bits_(other.bits_), bitmap_(other.bitmap_) {
+    other.bits_ = 0;
+    other.bitmap_ = nullptr;
+}
+
+Bitmap& Bitmap::operator=(Bitmap&& other) noexcept {
+    using std::swap;
+    swap(bits_, other.bits_);
+    swap(bitmap_, other.bitmap_);
+
+    return *this;
+}
+
 bool Bitmap::operator == (const Bitmap& bitmap) const {
     if (bits_ != bitmap.Size())
         return false;
@@ -95,6 +138,7 @@ void Bitmap::Set(uint32_t index) {
 }
 
 void Bitmap::Set(uint32_t startIndex, uint32_t endIndex) {
+    // TODO(wuhanqing): implement fast algorithm if one byte is all set
     for (uint32_t index = startIndex; index <= endIndex; ++index) {
         Set(index);
     }
@@ -110,6 +154,7 @@ void Bitmap::Clear(uint32_t index) {
 }
 
 void Bitmap::Clear(uint32_t startIndex, uint32_t endIndex) {
+    // TODO(wuhanqing): implement fast algorithm if one byte is all clear
     for (uint32_t index = startIndex; index <= endIndex; ++index) {
         Clear(index);
     }

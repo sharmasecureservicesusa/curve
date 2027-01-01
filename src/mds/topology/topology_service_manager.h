@@ -32,20 +32,36 @@
 #include "src/mds/copyset/copyset_policy.h"
 #include "src/common/concurrent/concurrent.h"
 #include "src/common/concurrent/name_lock.h"
+#include "src/mds/topology/topology_stat.h"
+#include "src/mds/topology/topology_chunk_allocator.h"
 
+using curve::mds::copyset::CopysetManager;
 
 namespace curve {
 namespace mds {
 namespace topology {
 
+struct ChunkServerRegistInfoBuilder {
+    ChunkServerRegistInfoBuilder() {}
+    virtual ~ChunkServerRegistInfoBuilder() {}
+
+    virtual int BuildEpochMap(::google::protobuf::Map<
+        ::google::protobuf::uint64, ::google::protobuf::uint64> *epochMap) = 0;
+};
 
 class TopologyServiceManager {
  public:
     TopologyServiceManager(
-        std::shared_ptr<Topology> topology,
-        std::shared_ptr<curve::mds::copyset::CopysetManager> copysetManager)
+        const std::shared_ptr<Topology> &topology,
+        const std::shared_ptr<TopologyStat> &topologyStat,
+        const std::shared_ptr<TopologyChunkAllocator> &topologychunkallocator,
+        const std::shared_ptr<CopysetManager> &copysetManager,
+        const std::shared_ptr<ChunkServerRegistInfoBuilder> &registInfoBuilder)
         : topology_(topology),
-          copysetManager_(copysetManager) {}
+          topoStat_(topologyStat),
+          topologyChunkAllocator_(topologychunkallocator),
+          copysetManager_(copysetManager),
+          registInfoBuilder_(registInfoBuilder) {}
 
     virtual ~TopologyServiceManager() {}
 
@@ -61,6 +77,10 @@ class TopologyServiceManager {
 
     virtual void GetChunkServer(const GetChunkServerInfoRequest *request,
                                 GetChunkServerInfoResponse *response);
+
+    virtual void GetChunkServerInCluster(
+        const GetChunkServerInClusterRequest *request,
+        GetChunkServerInClusterResponse *response);
 
     virtual void DeleteChunkServer(const DeleteChunkServerRequest *request,
                                    DeleteChunkServerResponse *response);
@@ -104,6 +124,22 @@ class TopologyServiceManager {
     virtual void ListPhysicalPool(const ListPhysicalPoolRequest *request,
                                   ListPhysicalPoolResponse *response);
 
+    virtual void ListPhysicalPoolsInPoolset(
+            const ListPhysicalPoolsInPoolsetRequest* request,
+            ListPhysicalPoolResponse* response);
+
+    virtual void CreatePoolset(const PoolsetRequest *request,
+                                PoolsetResponse *response);
+
+    virtual void GetPoolset(const PoolsetRequest *request,
+                             PoolsetResponse *response);
+
+    virtual void ListPoolset(const ListPoolsetRequest *request,
+                             ListPoolsetResponse *response);
+
+    virtual void DeletePoolset(const PoolsetRequest *request,
+                                PoolsetResponse *response);
+
     virtual void CreateLogicalPool(const CreateLogicalPoolRequest *request,
                                    CreateLogicalPoolResponse *response);
 
@@ -119,6 +155,10 @@ class TopologyServiceManager {
     virtual void SetLogicalPool(const SetLogicalPoolRequest *request,
                                 SetLogicalPoolResponse *response);
 
+    virtual void SetLogicalPoolScanState(
+        const SetLogicalPoolScanStateRequest* request,
+        SetLogicalPoolScanStateResponse* response);
+
     virtual void GetChunkServerListInCopySets(
         const GetChunkServerListInCopySetsRequest *request,
         GetChunkServerListInCopySetsResponse *response);
@@ -128,8 +168,11 @@ class TopologyServiceManager {
                       GetCopySetsInChunkServerResponse* response);
 
     virtual void GetCopySetsInCluster(
-                      const GetCopySetsInClusterRequest* request,
-                      GetCopySetsInClusterResponse* response);
+        const GetCopySetsInClusterRequest* request,
+        GetCopySetsInClusterResponse* response);
+
+    virtual void GetCopyset(const GetCopysetRequest* request,
+                            GetCopysetResponse* response);
 
     virtual void GetClusterInfo(
           const GetClusterInfoRequest* request,
@@ -154,6 +197,10 @@ class TopologyServiceManager {
     virtual bool CreateCopysetNodeOnChunkServer(
         ChunkServerIdType id,
         const std::vector<CopySetInfo> &copysetInfos);
+
+    virtual void ListChunkFormatStatus(
+        const ListChunkFormatStatusRequest* request,
+        ListChunkFormatStatusResponse* response);
 
  private:
     /**
@@ -208,6 +255,14 @@ class TopologyServiceManager {
     int RemoveErrLogicalPoolAndCopyset(const LogicalPool &pool,
         const std::vector<CopySetInfo> *copysetInfos);
 
+    /**
+     * @brief Convert topology CopySetInfo to proto CopysetInfo
+     * @param[in] in the topology CopySetInfo
+     * @param[in] out the proto CopysetInfo
+     */
+    void ConvertCopyset(const CopySetInfo& in,
+                        ::curve::common::CopysetInfo* out);
+
  private:
     /**
      * @brief topology module
@@ -215,9 +270,25 @@ class TopologyServiceManager {
     std::shared_ptr<Topology> topology_;
 
     /**
+     * @brief topology statistic module
+     */
+    std::shared_ptr<TopologyStat> topoStat_;
+
+    /**
+     * @brief topology allocation module
+     */
+    std::shared_ptr<TopologyChunkAllocator> topologyChunkAllocator_;
+
+    /**
      * @brief copyset manager module
      */
     std::shared_ptr<curve::mds::copyset::CopysetManager> copysetManager_;
+
+
+    /**
+     * @brief chunkserver register info builder
+     */
+    std::shared_ptr<ChunkServerRegistInfoBuilder> registInfoBuilder_;
 
     /**
      * @brief register mutex for chunkserver, preventing duplicate registration

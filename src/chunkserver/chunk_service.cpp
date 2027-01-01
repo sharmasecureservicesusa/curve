@@ -35,14 +35,23 @@
 #include "src/chunkserver/chunkserver_metrics.h"
 #include "src/chunkserver/op_request.h"
 #include "src/chunkserver/chunk_service_closure.h"
+#include "src/common/fast_align.h"
+
+#include "include/curve_compiler_specific.h"
 
 namespace curve {
 namespace chunkserver {
 
-ChunkServiceImpl::ChunkServiceImpl(ChunkServiceOptions chunkServiceOptions) :
-    chunkServiceOptions_(chunkServiceOptions),
-    copysetNodeManager_(chunkServiceOptions.copysetNodeManager),
-    inflightThrottle_(chunkServiceOptions.inflightThrottle) {
+using ::curve::common::is_aligned;
+
+ChunkServiceImpl::ChunkServiceImpl(
+        const ChunkServiceOptions& chunkServiceOptions,
+        const std::shared_ptr<EpochMap>& epochMap)
+    : chunkServiceOptions_(chunkServiceOptions),
+      copysetNodeManager_(chunkServiceOptions.copysetNodeManager),
+      inflightThrottle_(chunkServiceOptions.inflightThrottle),
+      epochMap_(epochMap),
+      blockSize_(copysetNodeManager_->GetCopysetNodeOptions().blockSize) {
     maxChunkSize_ = copysetNodeManager_->GetCopysetNodeOptions().maxChunkSize;
 }
 
@@ -113,6 +122,17 @@ void ChunkServiceImpl::WriteChunk(RpcController *controller,
              << " size: " << request->size() << " buf header: "
              << *(unsigned int *) cntl->request_attachment().to_string().c_str()
              << " attachement size " << cntl->request_attachment().size();
+
+    if (request->has_epoch()) {
+        if (!epochMap_->CheckEpoch(request->fileid(), request->epoch())) {
+            LOG(WARNING) << "I/O request, op: " << request->optype()
+                         << ", CheckEpoch failed, ChunkRequest: "
+                         << request->ShortDebugString();
+            response->set_status(
+                CHUNK_OP_STATUS::CHUNK_OP_STATUS_EPOCH_TOO_OLD);
+            return;
+        }
+    }
 
     // 判断request参数是否合法
     if (!CheckRequestOffsetAndLength(request->offset(), request->size())) {
@@ -196,6 +216,8 @@ void ChunkServiceImpl::CreateS3CloneChunk(RpcController* controller,
                        const CreateS3CloneChunkRequest* request,
                        CreateS3CloneChunkResponse* response,
                        Closure* done) {
+    (void)controller;
+    (void)request;
     brpc::ClosureGuard doneGuard(done);
     response->set_status(CHUNK_OP_STATUS::CHUNK_OP_STATUS_INVALID_REQUEST);
     LOG(INFO) << "Invalid request, serverSide Not implement yet";
@@ -223,7 +245,6 @@ void ChunkServiceImpl::ReadChunk(RpcController *controller,
     }
 
     // 判断request参数是否合法
-    auto maxSize = copysetNodeManager_->GetCopysetNodeOptions().maxChunkSize;
     if (!CheckRequestOffsetAndLength(request->offset(), request->size())) {
         response->set_status(CHUNK_OP_STATUS::CHUNK_OP_STATUS_INVALID_REQUEST);
         LOG(ERROR) << "I/O request, op: " << request->optype()
@@ -410,6 +431,7 @@ void ChunkServiceImpl::GetChunkInfo(RpcController *controller,
                                     const GetChunkInfoRequest *request,
                                     GetChunkInfoResponse *response,
                                     Closure *done) {
+    (void)controller;
     ChunkServiceClosure* closure =
         new (std::nothrow) ChunkServiceClosure(inflightThrottle_,
                                                nullptr,
@@ -479,6 +501,7 @@ void ChunkServiceImpl::GetChunkHash(RpcController *controller,
                                     const GetChunkHashRequest *request,
                                     GetChunkHashResponse *response,
                                     Closure *done) {
+    (void)controller;
     brpc::ClosureGuard doneGuard(done);
 
     // 判断request参数是否合法
@@ -534,24 +557,34 @@ void ChunkServiceImpl::GetChunkHash(RpcController *controller,
     }
 }
 
+void ChunkServiceImpl::UpdateEpoch(RpcController *controller,
+                const UpdateEpochRequest *request,
+                UpdateEpochResponse *response,
+                Closure *done) {
+    (void)controller;
+    brpc::ClosureGuard doneGuard(done);
+    bool success = epochMap_->UpdateEpoch(request->fileid(), request->epoch());
+    if (success) {
+        response->set_status(CHUNK_OP_STATUS::CHUNK_OP_STATUS_SUCCESS);
+        LOG(INFO) << "Update fileId: " << request->fileid()
+                  << " to epoch: " << request->epoch()
+                  << " success.";
+    } else {
+        response->set_status(CHUNK_OP_STATUS::CHUNK_OP_STATUS_EPOCH_TOO_OLD);
+        LOG(WARNING) << "Update fileId: " << request->fileid()
+                     << " to epoch: " << request->epoch()
+                     << " failed, epoch too old.";
+    }
+}
+
 bool ChunkServiceImpl::CheckRequestOffsetAndLength(uint32_t offset,
-                                                   uint32_t len) {
+                                                   uint32_t len) const {
     // 检查offset+len是否越界
-    if (offset + len > maxChunkSize_) {
+    if (CURVE_UNLIKELY(offset + len > maxChunkSize_)) {
         return false;
     }
 
-    // 检查offset是否对齐
-    if (offset % kOpRequestAlignSize != 0) {
-        return false;
-    }
-
-    // 检查len是否对齐
-    if (len % kOpRequestAlignSize != 0) {
-        return false;
-    }
-
-    return true;
+    return is_aligned(offset, blockSize_) && is_aligned(len, blockSize_);
 }
 
 }  // namespace chunkserver

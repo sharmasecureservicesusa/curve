@@ -22,9 +22,18 @@
  */
 #include "src/tools/namespace_tool.h"
 
+#include <algorithm>
+
+#include "absl/strings/str_format.h"
+
 DEFINE_string(fileName, "", "file name");
+DEFINE_string(dirName, "", "directory name");
+DEFINE_string(expireTime, "7d", "Time for file in recyclebin exceed expire time "  // NOLINT
+                                "will be deleted (default: 7d)");
 DEFINE_bool(forcedelete, false, "force delete file or not");
 DEFINE_uint64(fileLength, 20, "file length (GB)");
+DEFINE_uint64(newSize, 30, "the new size of expanded volume(GB)");
+DEFINE_string(poolset, "", "specify the poolset name");
 DEFINE_bool(isTest, false, "is unit test or not");
 DEFINE_uint64(offset, 0, "offset to query chunk location");
 DEFINE_uint64(rpc_timeout, 3000, "millisecond for rpc timeout");
@@ -38,6 +47,8 @@ DEFINE_string(throttleType, "", "throttle type");
 DEFINE_uint64(limit, 0, "throttle limit");
 DEFINE_int64(burst, -1, "throttle burst");
 DEFINE_int64(burstLength, -1, "throttle burst length");
+DEFINE_uint64(stripeUnit, 0, "stripe unit size");
+DEFINE_uint64(stripeCount, 0, "strip count");
 
 namespace curve {
 namespace tool {
@@ -59,9 +70,11 @@ bool NameSpaceTool::SupportCommand(const std::string& command) {
                                || command == kSegInfoCmd
                                || command == kDeleteCmd
                                || command == kCreateCmd
+                               || command == kExtendCmd
                                || command == kCleanRecycleCmd
                                || command == kChunkLocatitonCmd
-                               || command == kUpdateThrottle);
+                               || command == kUpdateThrottle
+                               || command == kListPoolsets);
 }
 
 // 根据命令行参数选择对应的操作
@@ -94,27 +107,56 @@ int NameSpaceTool::RunCommand(const std::string &cmd) {
             return 0;
         }
     } else if (cmd == kCleanRecycleCmd) {
-        if (FLAGS_isTest) {
-            return core_->CleanRecycleBin(fileName);
+        uint64_t expireTime;
+        if (!::curve::common::StringToTime(FLAGS_expireTime, &expireTime)) {
+            std::cout << "Clean recyclebin: invalid expireTime!" << std::endl;
+            return 0;
         }
-        std::cout << "Are you sure you want to clean the RecycleBin?"
-                  << "(yes/no)" << std::endl;
+
+        auto dirname = fileName.empty() ? "/" : fileName;
+        if (FLAGS_isTest) {
+            return core_->CleanRecycleBin(dirname, expireTime);
+        }
+        std::cout << "Are you sure you want to clean the RecycleBin, "
+                  << "the file in the directory " << dirname
+                  << " will be deleted forever (yes/no)" << std::endl;
         std::string str;
         std::cin >> str;
         if (str == "yes") {
-            return core_->CleanRecycleBin();;
+            return core_->CleanRecycleBin(dirname, expireTime);
         } else {
             std::cout << "Clean RecycleBin cancled!" << std::endl;
             return 0;
         }
     } else if (cmd == kCreateCmd) {
-        return core_->CreateFile(fileName, FLAGS_fileLength * mds::kGB);
+        if (!FLAGS_dirName.empty() && !FLAGS_fileName.empty()) {
+            std::cout << "Parameter error: dirName and fileName "
+                      << "can't be set at the same time!" << std::endl;
+            return -1;
+        }
+        bool normalFile = FLAGS_dirName.empty();
+        CreateFileContext context;
+        context.type = normalFile ? curve::mds::FileType::INODE_PAGEFILE
+                                  : curve::mds::FileType::INODE_DIRECTORY;
+        context.name = normalFile ? FLAGS_fileName : FLAGS_dirName;
+        if (normalFile) {
+            context.length = FLAGS_fileLength * mds::kGB;
+            context.stripeUnit = FLAGS_stripeUnit;
+            context.stripeCount = FLAGS_stripeCount;
+            context.poolset = FLAGS_poolset;
+        }
+
+        return core_->CreateFile(context);
+    } else if (cmd == kExtendCmd) {
+        return core_->ExtendVolume(fileName, FLAGS_newSize * mds::kGB);
     } else if (cmd == kChunkLocatitonCmd) {
         return PrintChunkLocation(fileName, FLAGS_offset);
     } else if (cmd == kUpdateThrottle) {
         return core_->UpdateFileThrottle(fileName, FLAGS_throttleType,
                                          FLAGS_limit, FLAGS_burst,
                                          FLAGS_burstLength);
+    } else if (cmd == kListPoolsets) {
+        return PrintPoolsets();
     } else {
         std::cout << "Command not support!" << std::endl;
         return -1;
@@ -129,10 +171,15 @@ void NameSpaceTool::PrintHelp(const std::string &cmd) {
     } else if (cmd == kSegInfoCmd) {
         std::cout << "curve_ops_tool " << cmd << " -fileName=/test [-mdsAddr=127.0.0.1:6666] [-confPath=/etc/curve/tools.conf]" << std::endl;  // NOLINT
     } else if (cmd == kCleanRecycleCmd) {
-        std::cout << "curve_ops_tool " << cmd << " [-fileName=/cinder] [-mdsAddr=127.0.0.1:6666] [-confPath=/etc/curve/tools.conf]" << std::endl;  // NOLINT
+        std::cout << "curve_ops_tool " << cmd << " [-fileName=/cinder] [-expireTime=1(s|m|h|d|M|y)] [-mdsAddr=127.0.0.1:6666] [-confPath=/etc/curve/tools.conf]" << std::endl;  // NOLINT
         std::cout << "If -fileName is specified, delete the files in recyclebin that the original directory is fileName" << std::endl;  // NOLINT
+        std::cout << "expireTime: s=second, m=minute, h=hour, d=day, M=month, y=year" << std::endl;  // NOLINT
     } else if (cmd == kCreateCmd) {
-        std::cout << "curve_ops_tool " << cmd << " -fileName=/test -userName=test -password=123 -fileLength=20‬  [-mdsAddr=127.0.0.1:6666] [-confPath=/etc/curve/tools.conf]" << std::endl;  // NOLINT
+        std::cout << "curve_ops_tool " << cmd << " -fileName=/test -userName=test -password=123 -fileLength=20 [--poolset=default] [-stripeUnit=32768] [-stripeCount=32]  [-mdsAddr=127.0.0.1:6666] [-confPath=/etc/curve/tools.conf]" << std::endl;  // NOLINT
+        std::cout << "curve_ops_tool " << cmd << " -dirName=/dir -userName=test -password=123 [-mdsAddr=127.0.0.1:6666] [-confPath=/etc/curve/tools.conf]" << std::endl;  // NOLINT
+        std::cout << "The first example can create a volume and the second create a directory." << std::endl;  // NOLINT
+    } else if (cmd == kExtendCmd) {
+        std::cout << "curve_ops_tool " << cmd << " -fileName=/test -userName=test -password=123 -newSize=30  [-mdsAddr=127.0.0.1:6666] [-confPath=/etc/curve/tools.conf]" << std::endl;  // NOLINT
     } else if (cmd == kDeleteCmd) {
         std::cout << "curve_ops_tool " << cmd << " -fileName=/test -userName=test -password=123 -forcedelete=true  [-mdsAddr=127.0.0.1:6666] [-confPath=/etc/curve/tools.conf]" << std::endl;  // NOLINT
     } else if (cmd == kChunkLocatitonCmd) {
@@ -252,6 +299,28 @@ int NameSpaceTool::PrintListDir(const std::string& dirName) {
     }
     std::cout << "Total file number: " << files.size() << std::endl;
     return ret;
+}
+
+int NameSpaceTool::PrintPoolsets() {
+    std::vector<PoolsetInfo> poolsets;
+    if (core_->ListPoolset(&poolsets) != 0) {
+        std::cout << "List poolset fail!" << std::endl;
+        return -1;
+    }
+
+    std::sort(poolsets.begin(), poolsets.end(),
+              [](const PoolsetInfo& a, const PoolsetInfo& b) {
+                  return a.poolsetid() < b.poolsetid();
+              });
+
+    for (const auto& poolset : poolsets) {
+        const std::string str = absl::StrFormat(
+                "id: %3d, name: %s, type: %s, desc: `%s`", poolset.poolsetid(),
+                poolset.poolsetname(), poolset.type(), poolset.desc());
+        std::cout << str << std::endl;
+    }
+
+    return 0;
 }
 
 int NameSpaceTool::PrintSegmentInfo(const std::string &fileName) {

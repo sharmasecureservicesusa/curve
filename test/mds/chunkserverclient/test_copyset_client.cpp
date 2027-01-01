@@ -34,7 +34,7 @@
 #include "src/mds/chunkserverclient/copyset_client.h"
 #include "test/mds/mock/mock_topology.h"
 #include "test/mds/mock/mock_chunkserver.h"
-#include "test/mds/chunkserverclient/mock_chunkserverclient.h"
+#include "test/mds/mock/mock_chunkserverclient.h"
 #include "src/mds/chunkserverclient/chunkserverclient_config.h"
 
 
@@ -65,6 +65,8 @@ using ::testing::Invoke;
 namespace curve {
 namespace mds {
 namespace chunkserverclient {
+
+using ::testing::DoAll;
 
 class TestCopysetClient : public ::testing::Test {
  protected:
@@ -404,7 +406,3 @@ TEST_F(TestCopysetClient, TestDeleteChunkRedirectFail) {
 }  // namespace chunkserverclient
 }  // namespace mds
 }  // namespace curve
-
-
-
-

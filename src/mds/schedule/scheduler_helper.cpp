@@ -133,13 +133,13 @@ bool SchedulerHelper::SatisfyZoneAndScatterWidthLimit(
         }
     }
 
-    if (zoneList.count(targetZone) <= 0) {
+    if (zoneList.count(targetZone) == 0) {
         zoneList[targetZone] = 1;
     } else {
         zoneList[targetZone] += 1;
     }
 
-    if (zoneList.size() < minZone) {
+    if (static_cast<int>(zoneList.size()) < minZone) {
         return false;
     }
 
@@ -246,7 +246,6 @@ void SchedulerHelper::CalculateAffectOfMigration(
     std::map<ChunkServerIdType, std::pair<int, int>> *scatterWidth) {
     // get scatter-width map and scatter-width of target
     std::map<ChunkServerIdType, int> targetMap;
-    std::pair<int, int> targetScatterWidth;
     if (target != UNINTIALIZE_ID) {
         topo->GetChunkServerScatterMap(target, &targetMap);
         (*scatterWidth)[target].first = targetMap.size();
@@ -254,7 +253,6 @@ void SchedulerHelper::CalculateAffectOfMigration(
 
     // get scatter-width map and scatter-width of the source
     std::map<ChunkServerIdType, int> sourceMap;
-    std::pair<int, int> sourceScatterWidth;
     if (source != UNINTIALIZE_ID) {
         topo->GetChunkServerScatterMap(source, &sourceMap);
         (*scatterWidth)[source].first = sourceMap.size();
@@ -272,14 +270,14 @@ void SchedulerHelper::CalculateAffectOfMigration(
         // if target was initialized
         if (target != UNINTIALIZE_ID) {
             // influence on target
-            if (targetMap.count(peer.id) <= 0) {
+            if (targetMap.count(peer.id) == 0) {
                 targetMap[peer.id] = 1;
             } else {
                 targetMap[peer.id]++;
             }
 
             // target's influence on other chunkservers
-            if (tmpMap.count(target) <= 0) {
+            if (tmpMap.count(target) == 0) {
                 tmpMap[target] = 1;
             } else {
                 tmpMap[target]++;
@@ -353,7 +351,7 @@ bool SchedulerHelper::InvovledReplicasSatisfyScatterWidthAfterMigration(
     return allSatisfy;
 }
 
-void SchedulerHelper::CopySetDistributionInOnlineChunkServer(
+void SchedulerHelper::GetCopySetDistributionInOnlineChunkServer(
         const std::vector<CopySetInfo> &copysetList,
         const std::vector<ChunkServerInfo> &chunkserverList,
         std::map<ChunkServerIdType, std::vector<CopySetInfo>> *out) {
@@ -370,15 +368,30 @@ void SchedulerHelper::CopySetDistributionInOnlineChunkServer(
 
     // remove offline chunkserver, and report empty list for empty chunkserver
     for (auto item : chunkserverList) {
+        // remove offline chunkserver
         if (item.IsOffline()) {
             out->erase(item.info.id);
             continue;
         }
+
+        // report empty list for chunkserver with no copyset
         if (out->find(item.info.id) == out->end()) {
             (*out)[item.info.id] = std::vector<CopySetInfo>{};
         }
     }
 }
+
+void SchedulerHelper::FilterCopySetDistributions(const ChunkServerStatus status,
+        const std::vector<ChunkServerInfo> &chunkserverList,
+        std::map<ChunkServerIdType, std::vector<CopySetInfo>> *distributions) {
+    for (auto item : chunkserverList) {
+        if (item.status != status) {
+            distributions->erase(item.info.id);
+        }
+    }
+    return;
+}
+
 }  // namespace schedule
 }  // namespace mds
 }  // namespace curve

@@ -21,13 +21,13 @@
  *          2018/10/10  Wenyu Zhou   Initial version
  */
 
-#include "src/client/libcbd.h"
+#include "include/client/libcbd.h"
 #include "src/client/config_info.h"
 #include "include/client/libcurve.h"
 
 extern "C" {
 
-CurveOptions g_cbd_libcurve_options = {0};
+CurveOptions g_cbd_libcurve_options = {false, 0};
 
 int cbd_libcurve_init(const CurveOptions* options) {
     int ret;
@@ -73,6 +73,10 @@ int cbd_libcurve_pwrite(int fd, const void* buf, off_t offset, size_t length) {
     return Write(fd, reinterpret_cast<const char*>(buf), offset, length);
 }
 
+int cbd_libcurve_pdiscard(int fd, off_t offset, size_t length) {
+    return Discard(fd, offset, length);
+}
+
 int cbd_libcurve_aio_pread(int fd, CurveAioContext* context) {
     return AioRead(fd, context);
 }
@@ -81,8 +85,13 @@ int cbd_libcurve_aio_pwrite(int fd, CurveAioContext* context) {
     return AioWrite(fd, context);
 }
 
+int cbd_libcurve_aio_pdiscard(int fd, CurveAioContext* context) {
+    return AioDiscard(fd, context);
+}
+
 int cbd_libcurve_sync(int fd) {
     // Ignored as it always sync writes to chunkserver currently
+    (void)fd;
     return 0;
 }
 
@@ -100,6 +109,11 @@ int64_t cbd_libcurve_filesize(const char* filename) {
 
 int cbd_libcurve_resize(const char* filename, int64_t size) {
     return Extend4Qemu(filename, size);
+}
+
+// return 0 for success, -1 for failed, others return an errno
+int cbd_libcurve_increase_epoch(const char* filename) {
+    return IncreaseEpoch(filename);
 }
 
 }  // extern "C"

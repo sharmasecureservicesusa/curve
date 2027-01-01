@@ -24,18 +24,22 @@
 
 #include <butil/iobuf.h>
 
-#include <vector>
 #include <string>
+#include <vector>
 
-#include "src/client/metacache.h"
-#include "src/client/io_tracker.h"
-#include "src/client/config_info.h"
-#include "src/client/request_context.h"
 #include "src/client/client_common.h"
 #include "src/client/client_config.h"
+#include "src/client/config_info.h"
+#include "src/client/io_tracker.h"
+#include "src/client/metacache.h"
+#include "src/client/request_context.h"
 
 namespace curve {
 namespace client {
+
+class MDSClient;
+class IOTracker;
+class FileSegment;
 
 class Splitor {
  public:
@@ -51,6 +55,7 @@ class Splitor {
      * @param: length数据长度
      * @param: mdsclient在查找metacahe失败时，通过mdsclient查找信息
      * @param: fi存储当前IO的一些基本信息，比如chunksize等
+     * @param: FileEpoch_t  file epoch info
      */
     static int IO2ChunkRequests(IOTracker* iotracker,
                            MetaCache* metaCache,
@@ -59,7 +64,8 @@ class Splitor {
                            off_t offset,
                            size_t length,
                            MDSClient* mdsclient,
-                           const FInfo_t* fi);
+                           const FInfo_t* fi,
+                           const FileEpoch_t* fEpoch);
 
     /**
      * 对单ChunkIO进行细粒度拆分
@@ -92,6 +98,11 @@ class Splitor {
                                                    MetaCache* metaCache,
                                                    ChunkIndex chunkIdx);
 
+    static bool NeedGetOrAllocateSegment(MetaCacheErrorType error,
+                                         OpType opType,
+                                         const ChunkIDInfo& chunkInfo,
+                                         const MetaCache* metaCache);
+
  private:
     /**
      * IO2ChunkRequests内部会调用这个函数，进行真正的拆分操作
@@ -113,6 +124,7 @@ class Splitor {
                            uint64_t length,
                            MDSClient* mdsclient,
                            const FInfo_t* fi,
+                           const FileEpoch_t* fEpoch,
                            ChunkIndex chunkidx);
 
     static bool GetOrAllocateSegment(bool allocateIfNotExist,
@@ -120,17 +132,26 @@ class Splitor {
                                      MDSClient* mdsClient,
                                      MetaCache* metaCache,
                                      const FInfo* fileInfo,
+                                     const FileEpoch_t *fEpoch,
                                      ChunkIndex chunkidx);
 
     static int SplitForNormal(IOTracker* iotracker, MetaCache* metaCache,
                               std::vector<RequestContext*>* targetlist,
                               butil::IOBuf* data, off_t offset, size_t length,
-                              MDSClient* mdsclient, const FInfo_t* fileInfo);
+                              MDSClient* mdsclient, const FInfo_t* fileInfo,
+                              const FileEpoch_t* fEpoch);
 
     static int SplitForStripe(IOTracker* iotracker, MetaCache* metaCache,
                               std::vector<RequestContext*>* targetlist,
                               butil::IOBuf* data, off_t offset, size_t length,
-                              MDSClient* mdsclient, const FInfo_t* fileInfo);
+                              MDSClient* mdsclient, const FInfo_t* fileInfo,
+                              const FileEpoch_t* fEpoch);
+
+    static bool MarkDiscardBitmap(IOTracker* iotracker,
+                                  FileSegment* fileSegment,
+                                  SegmentIndex segmentIndex,
+                                  uint64_t offset,
+                                  uint64_t len);
 
  private:
     // IO拆分模块所使用的配置信息

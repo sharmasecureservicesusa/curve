@@ -26,6 +26,12 @@
 namespace curve {
 namespace mds {
 
+void HeartbeatIntegrationCommon::PrepareAddPoolset(
+    const Poolset &poolset) {
+    int ret = topology_->AddPoolset(poolset);
+    EXPECT_EQ(topology::kTopoErrCodeSuccess, ret);
+}
+
 void HeartbeatIntegrationCommon::PrepareAddLogicalPool(
     const LogicalPool &lpool) {
     int ret = topology_->AddLogicalPool(lpool);
@@ -128,6 +134,7 @@ void HeartbeatIntegrationCommon::BuildBasicChunkServerRequest(
     stats->set_chunksizeusedbytes(100);
     stats->set_chunksizeleftbytes(100);
     stats->set_chunksizetrashedbytes(100);
+    stats->set_chunkfilepoolsize(200);
     req->set_allocated_stats(stats);
 }
 
@@ -186,10 +193,14 @@ void HeartbeatIntegrationCommon::RemoveOperatorFromOpController(
 
 void HeartbeatIntegrationCommon::PrepareBasicCluseter() {
     assert(topology_ != nullptr);
+    // add poolset
+    PoolsetIdType poolsetId = 2;
+    Poolset poolset(poolsetId, "testPoolset", "SSD", "descPoolset");
+    PrepareAddPoolset(poolset);
 
     // add physical pool
     PoolIdType physicalPoolId = 1;
-    PhysicalPool ppool(1, "testPhysicalPool", "descPhysicalPool");
+    PhysicalPool ppool(1, "testPhysicalPool", poolsetId, "descPhysicalPool");
     PrepareAddPhysicalPool(ppool);
 
     // add logical pool
@@ -200,7 +211,7 @@ void HeartbeatIntegrationCommon::PrepareBasicCluseter() {
     rap.pageFileRAP.zoneNum = 3;
     LogicalPool lpool(logicalPoolId, "testLogicalPool", physicalPoolId,
                       LogicalPoolType::PAGEFILE, rap, LogicalPool::UserPolicy(),
-                      0x888, true);
+                      0x888, true, true);
     PrepareAddLogicalPool(lpool);
 
     // add 3 zones
@@ -307,7 +318,7 @@ void HeartbeatIntegrationCommon::BuildBasicCluster() {
     auto copysetManager = std::make_shared<CopysetManager>(CopysetOption());
     auto allocStat = std::make_shared<MockAllocStatistic>();
     auto topologyServiceManager = std::make_shared<TopologyServiceManager>(
-        topology_, copysetManager);
+        topology_, topologyStat_, nullptr, copysetManager, nullptr);
 
     // 初始化basic集群
     PrepareBasicCluseter();

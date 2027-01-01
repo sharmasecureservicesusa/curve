@@ -150,6 +150,15 @@ bool FakeMDS::StartService() {
     FakeReturn* fakeGetFileInforet = new FakeReturn(nullptr, static_cast<void*>(getfileinforesponse));      // NOLINT
     fakecurvefsservice_.SetGetFileInfoFakeReturn(fakeGetFileInforet);
 
+    // set DeAllocateSegment fake return
+    auto* deAllocateSegmentResponse =
+        new curve::mds::DeAllocateSegmentResponse();
+    deAllocateSegmentResponse->set_statuscode(curve::mds::StatusCode::kOK);
+    auto* deAllocateSegmentFakeRet =
+        new FakeReturn(nullptr, deAllocateSegmentResponse);
+    fakecurvefsservice_.SetDeAllocateSegmentFakeReturn(
+        deAllocateSegmentFakeRet);
+
     /**
      * set GetOrAllocateSegment fake return
      */
@@ -284,7 +293,7 @@ bool FakeMDS::StartService() {
     /**
      * set get snap allocate info
      */
-    FakeReturn* snapfakeret = new FakeReturn(nullptr, static_cast<void*>(getallocateresponse));      // NOLINT
+    // FakeReturn* snapfakeret = new FakeReturn(nullptr, static_cast<void*>(getallocateresponse));      // NOLINT
     fakecurvefsservice_.SetGetSnapshotSegmentInfo(fakeret);
 
     /**
@@ -319,7 +328,6 @@ bool FakeMDS::StartService() {
     /**
      * set list physical pool response
      */
-    ListPhysicalPoolResponse* listphypoolresp = new ListPhysicalPoolResponse();
     FakeReturn* fakeListPPRet = new FakeReturn(nullptr, response);
     faketopologyservice_.fakelistpoolret_ = fakeListPPRet;
 
@@ -416,7 +424,7 @@ void FakeMDS::CreateFakeChunkservers(bool enablecli) {
         }
 
         if (chunkservers_[i]->Start(server_addrs_[i], &options) != 0) {
-            LOG(FATAL) << "Fail to start Server";
+            LOG(FATAL) << "Fail to start Server, addr: " << server_addrs_[i];
         }
         LOG(INFO) << "Created chunkserver: " << server_addrs_[i];
 

@@ -142,6 +142,23 @@ class FakeMDSCurveFSService : public curve::mds::CurveFSService {
         response->CopyFrom(*resp);
     }
 
+    void IncreaseFileEpoch(::google::protobuf::RpcController* controller,
+                       const ::curve::mds::IncreaseFileEpochRequest* request,
+                       ::curve::mds::IncreaseFileEpochResponse* response,
+                       ::google::protobuf::Closure* done) {
+        brpc::ClosureGuard done_guard(done);
+        if (fakeIncreaseFileEpochret_->controller_ != nullptr &&
+            fakeIncreaseFileEpochret_->controller_->Failed()) {
+            controller->SetFailed("failed");
+        }
+
+        retrytimes_++;
+
+        auto resp = static_cast<::curve::mds::IncreaseFileEpochResponse*>(
+                    fakeIncreaseFileEpochret_->response_);
+        response->CopyFrom(*resp);
+    }
+
     void GetAllocatedSize(::google::protobuf::RpcController* controller,
                           const ::curve::mds::GetAllocatedSizeRequest* request,
                           ::curve::mds::GetAllocatedSizeResponse* response,
@@ -187,6 +204,7 @@ class FakeMDSCurveFSService : public curve::mds::CurveFSService {
             LOG(INFO) << "request filename = " << request->filename();
             ASSERT_EQ(request->filename()[0], '/');
         };
+        (void)checkFullpath;
 
         fiu_do_on("test/client/fake/fakeMDS.GetOrAllocateSegment",
                  checkFullpath());
@@ -199,6 +217,22 @@ class FakeMDSCurveFSService : public curve::mds::CurveFSService {
                     fakeGetOrAllocateSegmentret_->response_);
         }
         response->CopyFrom(*resp);
+    }
+
+    void DeAllocateSegment(google::protobuf::RpcController* cntl_base,
+                           const curve::mds::DeAllocateSegmentRequest* request,
+                           curve::mds::DeAllocateSegmentResponse* response,
+                           google::protobuf::Closure* done) {
+        brpc::ClosureGuard doneGuard(done);
+        if (fakeDeAllocateSegment_->controller_ != nullptr &&
+            fakeDeAllocateSegment_->controller_->Failed()) {
+            cntl_base->SetFailed("failed");
+            return;
+        }
+
+        auto fakeResponse =
+            static_cast<decltype(response)>(fakeDeAllocateSegment_->response_);
+        response->CopyFrom(*fakeResponse);
     }
 
     void OpenFile(::google::protobuf::RpcController* controller,
@@ -598,6 +632,10 @@ class FakeMDSCurveFSService : public curve::mds::CurveFSService {
         fakeGetFileInforet_ = fakeret;
     }
 
+    void SetIncreaseFileEpochReturn(FakeReturn* fakeret) {
+        fakeIncreaseFileEpochret_ = fakeret;
+    }
+
     void SetGetAllocatedSizeReturn(FakeReturn* fakeret) {
         fakeGetAllocatedSizeRet_ = fakeret;
     }
@@ -608,6 +646,10 @@ class FakeMDSCurveFSService : public curve::mds::CurveFSService {
 
     void SetGetOrAllocateSegmentFakeReturnForClone(FakeReturn* fakeret) {
         fakeGetOrAllocateSegmentretForClone_ = fakeret;
+    }
+
+    void SetDeAllocateSegmentFakeReturn(FakeReturn* fakeret) {
+        fakeDeAllocateSegment_ = fakeret;
     }
 
     void SetOpenFile(FakeReturn* fakeret) {
@@ -714,9 +756,11 @@ class FakeMDSCurveFSService : public curve::mds::CurveFSService {
     FakeReturn* fakeCreateCloneFile_;
     FakeReturn* fakeCreateFileret_;
     FakeReturn* fakeGetFileInforet_;
+    FakeReturn* fakeIncreaseFileEpochret_;
     FakeReturn* fakeGetAllocatedSizeRet_;
     FakeReturn* fakeGetOrAllocateSegmentret_;
     FakeReturn* fakeGetOrAllocateSegmentretForClone_;
+    FakeReturn* fakeDeAllocateSegment_;
     FakeReturn* fakeopenfile_;
     FakeReturn* fakeclosefile_;
     FakeReturn* fakerenamefile_;

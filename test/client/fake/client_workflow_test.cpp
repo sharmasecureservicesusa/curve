@@ -35,7 +35,7 @@
 #include "test/client/fake/fakeMDS.h"
 #include "src/client/client_common.h"
 
-using curve::client::ChunkServerAddr;
+using curve::client::PeerAddr;
 using curve::client::EndPoint;
 
 uint32_t segment_size = 1 * 1024 * 1024 * 1024ul;   // NOLINT
@@ -70,7 +70,7 @@ void readcallbacktest(CurveAioContext* context) {
 int main(int argc, char ** argv) {
     // google::InitGoogleLogging(argv[0]);
     google::ParseCommandLineFlags(&argc, &argv, false);
-    std::string configpath = "./test/client/client.conf";
+    std::string configpath = "./test/client/configs/client.conf";
 
     if (Init(configpath.c_str()) != 0) {
         LOG(FATAL) << "Fail to init config";

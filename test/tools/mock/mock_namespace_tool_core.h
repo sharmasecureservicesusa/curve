@@ -47,7 +47,7 @@ class MockNameSpaceToolCore : public NameSpaceToolCore {
                                      const CopySetIdType&,
                                      std::vector<ChunkServerLocation>*));
     MOCK_METHOD2(DeleteFile, int(const std::string&, bool));
-    MOCK_METHOD2(CreateFile, int(const std::string&, uint64_t));
+    MOCK_METHOD1(CreateFile, int(const CreateFileContext&));
     MOCK_METHOD3(GetAllocatedSize, int(const std::string&,
                                        uint64_t*, AllocMap*));
     MOCK_METHOD2(GetFileSegments, int(const std::string&,
@@ -55,7 +55,7 @@ class MockNameSpaceToolCore : public NameSpaceToolCore {
     MOCK_METHOD4(QueryChunkCopyset, int(const std::string&, uint64_t,
                           uint64_t*,
                           std::pair<uint32_t, uint32_t>*));
-    MOCK_METHOD1(CleanRecycleBin, int(const std::string&));
+    MOCK_METHOD2(CleanRecycleBin, int(const std::string&, uint64_t expireTime));
     MOCK_METHOD2(GetFileSize, int(const std::string&, uint64_t*));
 };
 }  // namespace tool

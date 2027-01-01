@@ -47,34 +47,39 @@
 #include "src/tools/common.h"
 #include "src/tools/curve_tool_define.h"
 
+using curve::common::ChunkServerLocation;
+using curve::common::CopysetInfo;
 using curve::mds::FileInfo;
+using curve::mds::PageFileChunkInfo;
 using curve::mds::PageFileSegment;
 using curve::mds::StatusCode;
-using curve::mds::PageFileChunkInfo;
-using curve::mds::topology::kTopoErrCodeSuccess;
-using curve::mds::topology::ChunkServerInfo;
-using curve::mds::topology::ChunkServerLocation;
-using curve::mds::topology::CopySetServerInfo;
-using curve::mds::topology::ServerInfo;
-using curve::mds::topology::ZoneInfo;
-using curve::mds::topology::PhysicalPoolInfo;
-using curve::mds::topology::LogicalPoolInfo;
-using curve::common::CopysetInfo;
-using curve::mds::topology::ServerIdType;
-using curve::mds::topology::ZoneIdType;
-using curve::mds::topology::PoolIdType;
-using curve::mds::topology::CopySetIdType;
+using curve::mds::topology::ChunkFormatStatus;
 using curve::mds::topology::ChunkServerIdType;
+using curve::mds::topology::ChunkServerInfo;
 using curve::mds::topology::ChunkServerStatus;
-using curve::mds::topology::ListChunkServerRequest;
+using curve::mds::topology::CopySetIdType;
+using curve::mds::topology::CopySetServerInfo;
 using curve::mds::topology::GetChunkServerInfoRequest;
 using curve::mds::topology::GetCopySetsInChunkServerRequest;
+using curve::mds::topology::kTopoErrCodeSuccess;
+using curve::mds::topology::ListChunkFormatStatusRequest;
+using curve::mds::topology::ListChunkServerRequest;
+using curve::mds::topology::LogicalPoolInfo;
+using curve::mds::topology::PhysicalPoolInfo;
+using curve::mds::topology::PoolIdType;
+using curve::mds::topology::ServerIdType;
+using curve::mds::topology::ServerInfo;
+using curve::mds::topology::ZoneIdType;
+using curve::mds::topology::ZoneInfo;
+
 using curve::mds::schedule::RapidLeaderScheduleRequst;
 using curve::mds::schedule::RapidLeaderScheduleResponse;
 using curve::common::Authenticator;
 
 namespace curve {
 namespace tool {
+
+using curve::mds::topology::PoolsetInfo;
 
 enum class GetSegmentRes {
     kOK = 0,   // 获取segment成功
@@ -84,6 +89,15 @@ enum class GetSegmentRes {
 };
 
 using AllocMap = std::unordered_map<PoolIdType, uint64_t>;
+
+struct CreateFileContext {
+    curve::mds::FileType type;
+    std::string name;
+    uint64_t length;
+    uint64_t stripeUnit;
+    uint64_t stripeCount;
+    std::string poolset;
+};
 
 class MDSClient {
  public:
@@ -167,12 +181,15 @@ class MDSClient {
                            bool forcedelete = false);
 
     /**
-     *  @brief 创建pageFile文件
-     *  @param fileName 文件名
+     *  @brief create pageFile or directory
+     *  @param fileName file name or dir name
      *  @param length 文件长度
+     *  @param normalFile is file or dir
+     *  @param stripeUnit stripe unit size
+     *  @param stripeCount the amount of stripes
      *  @return 成功返回0，失败返回-1
      */
-    virtual int CreateFile(const std::string& fileName, uint64_t length);
+    virtual int CreateFile(const CreateFileContext& context);
 
     /**
      *  @brief List all volumes on copysets
@@ -183,6 +200,14 @@ class MDSClient {
     virtual int ListVolumesOnCopyset(
                         const std::vector<common::CopysetInfo>& copysets,
                         std::vector<std::string>* fileNames);
+
+    /**
+     *  @brief 扩容卷
+     *  @param fileName 文件名
+     *  @param newSize 扩容后的卷大小
+     *  @return 成功返回0，失败返回-1
+     */
+    virtual int ExtendVolume(const std::string& fileName, uint64_t newSize);
 
     /**
      *  @brief 列出client的dummyserver的地址
@@ -313,11 +338,24 @@ class MDSClient {
                                  std::vector<CopysetInfo>* copysets);
 
     /**
-     *  @brief 获取集群中的所有copyset
-     *  @param[out] copysets 集群中copyset的列表
-     *  @return 成功返回0，失败返回-1
+     * @brief Get all copysets in cluster
+     * @param[out] the copyset list
+     * @param[in] filterScaning whether need to filter copyset which in scaning
+     * @return 0 if success, else return -1
      */
-    virtual int GetCopySetsInCluster(std::vector<CopysetInfo>* copysets);
+    virtual int GetCopySetsInCluster(std::vector<CopysetInfo>* copysetInfos,
+                                     bool filterScaning = false);
+
+    /**
+     * @brief Get specify copyset
+     * @param[in] lpid logical pool id
+     * @param[in] copysetId copyset id
+     * @param[out] copysetInfo the copyset
+     * @return 0 if success, else return -1
+     */
+    virtual int GetCopyset(PoolIdType lpid,
+                           CopySetIdType copysetId,
+                           CopysetInfo* copysetInfo);
 
     /**
      *  @brief 列出集群中的所有server
@@ -414,6 +452,14 @@ class MDSClient {
     virtual int RapidLeaderSchedule(PoolIdType lpid);
 
     /**
+     * @brief Set specify logical pool to enable/disable scan
+     * @param[in] lpid logical pool id
+     * @param[in] scanEnable enable(true)/disable(false) scan
+     * @return 0 if set success, else return -1
+     */
+    virtual int SetLogicalPoolScanState(PoolIdType lpid, bool scanEnable);
+
+    /**
      *  @brief 获取mds在线状态,
      *          dummyserver在线且dummyserver记录的listen addr
      *          与mds地址一致才认为在线
@@ -434,6 +480,10 @@ class MDSClient {
 
     virtual int UpdateFileThrottleParams(
         const std::string& fileName, const curve::mds::ThrottleParams& params);
+
+    int ListPoolset(std::vector<PoolsetInfo>* poolsets);
+
+    int ListChunkFormatStatus(std::vector<ChunkFormatStatus>* formatStatuses);
 
  private:
     /**

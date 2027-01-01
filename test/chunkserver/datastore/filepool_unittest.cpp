@@ -52,8 +52,9 @@ using ::testing::StrEq;
 using curve::chunkserver::FilePool;
 using curve::chunkserver::FilePoolHelper;
 using curve::chunkserver::FilePoolOptions;
-using curve::chunkserver::FilePoolState_t;
-using curve::common::kFilePoolMaigic;
+using curve::chunkserver::FilePoolState;
+using curve::chunkserver::FilePoolMeta;
+using curve::common::kFilePoolMagic;
 using curve::fs::FileSystemType;
 using curve::fs::LocalFileSystem;
 using curve::fs::LocalFsFactory;
@@ -66,7 +67,7 @@ const char POOL1_DIR[] = "./cspooltest/pool1/";
 const char POOL2_DIR[] = "./cspooltest/pool2/";
 const char FILEPOOL_DIR[] = "./cspooltest/filePool/";
 
-class CSFilePool_test : public testing::Test {
+class CSFilePool_test : public testing::TestWithParam<bool> {
  public:
     void SetUp() {
         fsptr = LocalFsFactory::CreateFs(FileSystemType::EXT4, "");
@@ -86,26 +87,42 @@ class CSFilePool_test : public testing::Test {
             ASSERT_EQ(0, fsptr->Delete(POOL2_DIR));
         }
 
-        int count = 1;
-        ASSERT_EQ(0, fsptr->Mkdir("./cspooltest/"));
-        ASSERT_EQ(0, fsptr->Mkdir(FILEPOOL_DIR));
-        while (count < 51) {
-            std::string filename = FILEPOOL_DIR + std::to_string(count);
+        auto createFile = [&](int num, bool isCleaned) {
+            std::string filename = FILEPOOL_DIR + std::to_string(num);
+            char data[8192];
+            if (isCleaned) {
+                filename = filename + ".clean";
+                memset(data, 0, 8192);
+            } else {
+                memset(data, 'a', 8192);
+            }
+
             int fd = fsptr->Open(filename.c_str(), O_RDWR | O_CREAT);
             ASSERT_GT(fd, 0);
-            char data[8192];
-            memset(data, 'a', 8192);
             fsptr->Write(fd, data, 0, 8192);
             fsptr->Close(fd);
-            count++;
+        };
+
+        ASSERT_EQ(0, fsptr->Mkdir("./cspooltest/"));
+        ASSERT_EQ(0, fsptr->Mkdir(FILEPOOL_DIR));
+        for (int i = 1; i <= 100; i++) {
+            createFile(i, i > 50);
         }
 
         uint32_t chunksize = 4096;
         uint32_t metapagesize = 4096;
+        uint32_t blockSize = 4096;
+
+        FilePoolMeta meta;
+        if (GetParam()) {
+            meta =
+                FilePoolMeta{chunksize, metapagesize, blockSize, FILEPOOL_DIR};
+        } else {
+            meta = FilePoolMeta{chunksize, metapagesize, FILEPOOL_DIR};
+        }
 
         int ret = FilePoolHelper::PersistEnCodeMetaInfo(
-            fsptr, chunksize, metapagesize, FILEPOOL_DIR,
-            "./cspooltest/filePool.meta");
+            fsptr, meta, "./cspooltest/filePool.meta");
 
         if (ret == -1) {
             LOG(ERROR) << "persist chunkfile pool meta info failed!";
@@ -129,6 +146,7 @@ class CSFilePool_test : public testing::Test {
     }
 
     void TearDown() {
+        ASSERT_TRUE(chunkFilePoolPtr_->StopCleaning());
         fsptr->Delete("./cspooltest");
         chunkFilePoolPtr_->UnInitialize();
     }
@@ -151,30 +169,27 @@ bool CheckFileOpenOrNot(const std::string& filename) {
     return out.find("No such file or directory") != out.npos;
 }
 
-TEST_F(CSFilePool_test, InitializeTest) {
+TEST_P(CSFilePool_test, InitializeNomalTest) {
     std::string filePool = "./cspooltest/filePool.meta";
     const std::string filePoolPath = FILEPOOL_DIR;
 
     FilePoolOptions cfop;
     cfop.fileSize = 4096;
     cfop.metaPageSize = 4096;
+    cfop.blockSize = 4096;
     memcpy(cfop.metaPath, filePool.c_str(), filePool.size());
+    memcpy(cfop.filePoolDir, filePoolPath.c_str(), filePoolPath.size());
 
     // initialize
     ASSERT_TRUE(chunkFilePoolPtr_->Initialize(cfop));
-    ASSERT_EQ(50, chunkFilePoolPtr_->Size());
+    ASSERT_EQ(100, chunkFilePoolPtr_->Size());
     // 初始化阶段会扫描FilePool内的所有文件，在扫描结束之后需要关闭这些文件
     // 防止过多的文件描述符被占用
     ASSERT_FALSE(CheckFileOpenOrNot(filePoolPath + "1"));
     ASSERT_FALSE(CheckFileOpenOrNot(filePoolPath + "2"));
-    cfop.fileSize = 8192;
-    cfop.metaPageSize = 4096;
-    // test meta content wrong
-    ASSERT_FALSE(chunkFilePoolPtr_->Initialize(cfop));
-    cfop.fileSize = 8192;
-    cfop.metaPageSize = 4096;
-    ASSERT_FALSE(chunkFilePoolPtr_->Initialize(cfop));
-    // invalid file name
+    ASSERT_FALSE(CheckFileOpenOrNot(filePoolPath + "50.clean"));
+    ASSERT_FALSE(CheckFileOpenOrNot(filePoolPath + "100.clean"));
+
     std::string filename = filePoolPath + "a";
     cfop.fileSize = 4096;
     cfop.metaPageSize = 4096;
@@ -201,86 +216,183 @@ TEST_F(CSFilePool_test, InitializeTest) {
     fsptr->Delete("./cspooltest/filePool.meta3");
 }
 
-TEST_F(CSFilePool_test, GetFileTest) {
+TEST_P(CSFilePool_test, InitializeFormatTest) {
+    std::string filePool = "./cspooltest/filePool1.meta";
+    const std::string filePoolPath = POOL1_DIR;
+    std::string filePath = "./cspooltest/file";
+
+    FilePoolOptions cfop;
+    cfop.fileSize = 4096;
+    cfop.metaPageSize = 4096;
+    cfop.blockSize = 4096;
+
+    cfop.formatThreadNum = 2;
+    memcpy(cfop.metaPath, filePool.c_str(), filePool.size());
+    memcpy(cfop.filePoolDir, filePoolPath.c_str(), filePoolPath.size());
+
+    char metaPage[cfop.metaPageSize];  // NOLINT
+
+    {
+        // meta file not exit.
+        FilePool pool(fsptr);
+        cfop.filePoolSize = 8192 * 10;
+        ASSERT_TRUE(pool.Initialize(cfop));
+        ASSERT_EQ(0, pool.GetFile(filePath, (const char*)&metaPage));
+        ASSERT_EQ(0, pool.RecycleFile(filePath));
+        pool.WaitoFormatDoneForTesting();
+        ASSERT_EQ(pool.Size(), 10);
+    }
+
+    {
+        // filepool is not empty.
+        FilePool pool(fsptr);
+        cfop.filePoolSize = 8192 * 20;
+        ASSERT_TRUE(pool.Initialize(cfop));
+        pool.WaitoFormatDoneForTesting();
+        ASSERT_EQ(pool.Size(), 20);
+    }
+
+    {
+        // the chunk num of filepool is less than preAllcateNum.
+        FilePool pool(fsptr);
+        cfop.filePoolSize = 8192 * 10;
+        ASSERT_TRUE(pool.Initialize(cfop));
+        pool.WaitoFormatDoneForTesting();
+        ASSERT_EQ(20, pool.Size());
+    }
+
+    {
+        // get file while fil epool is formatting.
+        FilePool pool(fsptr);
+        std::string filePath = "./cspooltest/file";
+        cfop.filePoolSize = 8192 * 100;
+        ASSERT_TRUE(pool.Initialize(cfop));
+        ASSERT_EQ(0, pool.GetFile(filePath, (const char*)&metaPage));
+        ASSERT_EQ(0, pool.RecycleFile(filePath));
+        sleep(3);
+        ASSERT_GT(pool.Size(), 20);
+    }
+}
+
+TEST_P(CSFilePool_test, GetFileTest) {
     std::string filePool = "./cspooltest/filePool.meta";
     FilePoolOptions cfop;
     cfop.fileSize = 4096;
     cfop.metaPageSize = 4096;
+    cfop.blockSize = 4096;
     memcpy(cfop.metaPath, filePool.c_str(), filePool.size());
-    // test get chunk success
+    strncpy(cfop.filePoolDir, FILEPOOL_DIR, strlen(FILEPOOL_DIR) + 1);
+
     char metapage[4096];
     memset(metapage, '1', 4096);
-    ASSERT_EQ(-1, chunkFilePoolPtr_->GetFile("./new_exit", metapage));
-    ASSERT_EQ(-2, fsptr->Delete("./new_exit"));
-    chunkFilePoolPtr_->Initialize(cfop);
-    ASSERT_EQ(50, chunkFilePoolPtr_->Size());
-    ASSERT_EQ(0, chunkFilePoolPtr_->GetFile("./new1", metapage));
-    ASSERT_EQ(49, chunkFilePoolPtr_->Size());
-    ASSERT_TRUE(fsptr->FileExists("./new1"));
-    int fd = fsptr->Open("./new1", O_RDWR);
-    char data[4096];
-    ASSERT_GE(fd, 0);
-    int len = fsptr->Read(fd, data, 0, 4096);
-    ASSERT_EQ(4096, len);
-    for (int i = 0; i < 4096; i++) {
-        ASSERT_EQ(data[i], '1');
-    }
-    ASSERT_EQ(0, fsptr->Close(fd));
-    ASSERT_EQ(0, fsptr->Delete("./new1"));
 
-    // test get chunk success
-    ASSERT_EQ(0, chunkFilePoolPtr_->GetFile("./new2", metapage));
-    ASSERT_TRUE(fsptr->FileExists("./new2"));
-    ASSERT_NE(49, chunkFilePoolPtr_->Size());
-    ASSERT_EQ(0, fsptr->Delete("./new2"));
+    // CASE 1: chunk file pool is empty
+    ASSERT_EQ(-1, chunkFilePoolPtr_->GetFile("test0", metapage));
+    ASSERT_EQ(-2, fsptr->Delete("test0"));
+
+    // CASE 2: get dirty chunk
+    auto checkBytes = [this](const std::string& filename,
+                             char byte,
+                             bool isCleaned = false) {
+        ASSERT_TRUE(fsptr->FileExists(filename));
+        int fd = fsptr->Open(filename, O_RDWR);
+        ASSERT_GE(fd, 0);
+
+        char data[4096];
+        int len = fsptr->Read(fd, data, 0, 4096);
+        ASSERT_EQ(4096, len);
+
+        for (int i = 0; i < 4096; i++) {
+            ASSERT_EQ(data[i], byte);
+        }
+
+        if (isCleaned) {
+            for (int i = 4096; i < 8092; i++) {
+                ASSERT_EQ(data[i], '\0');
+            }
+        }
+
+        ASSERT_EQ(0, fsptr->Close(fd));
+        ASSERT_EQ(0, fsptr->Delete(filename));
+    };
+
+    ASSERT_TRUE(chunkFilePoolPtr_->Initialize(cfop));
+    auto currentStat = chunkFilePoolPtr_->GetState();
+    ASSERT_EQ(50, currentStat.dirtyChunksLeft);
+    ASSERT_EQ(50, currentStat.cleanChunksLeft);
+    ASSERT_EQ(100, chunkFilePoolPtr_->Size());
+
+    ASSERT_EQ(0, chunkFilePoolPtr_->GetFile("test1", metapage));
+    currentStat = chunkFilePoolPtr_->GetState();
+    ASSERT_EQ(49, currentStat.dirtyChunksLeft);
+    ASSERT_EQ(50, currentStat.cleanChunksLeft);
+    ASSERT_EQ(99, chunkFilePoolPtr_->Size());
+    checkBytes("test1", '1');
+
+    // CASE 3: get clean chunk
+    memset(metapage, '2', 4096);
+    int ret = chunkFilePoolPtr_->GetFile("test2", metapage, true);
+    ASSERT_EQ(0, ret);
+    currentStat = chunkFilePoolPtr_->GetState();
+    ASSERT_EQ(49, currentStat.dirtyChunksLeft);
+    ASSERT_EQ(49, currentStat.cleanChunksLeft);
+    ASSERT_EQ(98, chunkFilePoolPtr_->Size());
+    checkBytes("test2", '2');
 }
 
-TEST_F(CSFilePool_test, RecycleFileTest) {
+TEST_P(CSFilePool_test, RecycleFileTest) {
     std::string filePool = "./cspooltest/filePool.meta";
     const std::string filePoolPath = FILEPOOL_DIR;
     FilePoolOptions cfop;
     cfop.fileSize = 4096;
     cfop.metaPageSize = 4096;
+    cfop.blockSize = 4096;
     memcpy(cfop.metaPath, filePool.c_str(), filePool.size());
+    strncpy(cfop.filePoolDir, FILEPOOL_DIR, strlen(FILEPOOL_DIR) + 1);
 
-    chunkFilePoolPtr_->Initialize(cfop);
-    FilePoolState_t currentStat = chunkFilePoolPtr_->GetState();
-    ASSERT_EQ(50, currentStat.preallocatedChunksLeft);
-    ASSERT_EQ(50, chunkFilePoolPtr_->Size());
+    ASSERT_TRUE(chunkFilePoolPtr_->Initialize(cfop));
+    FilePoolState currentStat = chunkFilePoolPtr_->GetState();
+    ASSERT_EQ(50, currentStat.dirtyChunksLeft);
+    ASSERT_EQ(50, currentStat.cleanChunksLeft);
+    ASSERT_EQ(100, chunkFilePoolPtr_->Size());
+
     char metapage[4096];
     memset(metapage, '1', 4096);
     ASSERT_EQ(0, chunkFilePoolPtr_->GetFile("./new1", metapage));
     ASSERT_TRUE(fsptr->FileExists("./new1"));
-    ASSERT_EQ(49, chunkFilePoolPtr_->Size());
-
     currentStat = chunkFilePoolPtr_->GetState();
-    ASSERT_EQ(49, currentStat.preallocatedChunksLeft);
+    ASSERT_EQ(49, currentStat.dirtyChunksLeft);
+    ASSERT_EQ(50, currentStat.cleanChunksLeft);
+    ASSERT_EQ(99, chunkFilePoolPtr_->Size());
 
     chunkFilePoolPtr_->RecycleFile("./new1");
-    ASSERT_EQ(50, chunkFilePoolPtr_->Size());
-
+    ASSERT_EQ(100, chunkFilePoolPtr_->Size());
     currentStat = chunkFilePoolPtr_->GetState();
-    ASSERT_EQ(50, currentStat.preallocatedChunksLeft);
+    ASSERT_EQ(50, currentStat.dirtyChunksLeft);
+    ASSERT_EQ(50, currentStat.cleanChunksLeft);
 
     ASSERT_FALSE(fsptr->FileExists("./new1"));
     ASSERT_TRUE(fsptr->FileExists(filePoolPath + "4"));
     ASSERT_EQ(0, fsptr->Delete(filePoolPath + "4"));
 }
 
-TEST_F(CSFilePool_test, UsePoolConcurrentGetAndRecycle) {
+TEST_P(CSFilePool_test, UsePoolConcurrentGetAndRecycle) {
     std::string filePool = "./cspooltest/filePool.meta";
     const std::string filePoolPath = FILEPOOL_DIR;
     FilePoolOptions cfop;
     memcpy(cfop.filePoolDir, filePoolPath.c_str(), filePoolPath.size());
     cfop.fileSize = 4096;
     cfop.metaPageSize = 4096;
+    cfop.blockSize = 4096;
     cfop.getFileFromPool = true;
     cfop.retryTimes = 1;
     memcpy(cfop.metaPath, filePool.c_str(), filePool.size());
-
+    strncpy(cfop.filePoolDir, FILEPOOL_DIR, strlen(FILEPOOL_DIR) + 1);
     /* step 1. prepare file for filePool and pool2 */
     int count = 1;
-    while (count <= TOTAL_FILE_NUM) {
+
+    // NOTE: there are 50 clean chunks in pool already
+    while (count <= TOTAL_FILE_NUM - 50) {
         std::string filename = filePoolPath + std::to_string(count);
         int fd = fsptr->Open(filename.c_str(), O_RDWR | O_CREAT);
         char data[8192];
@@ -304,7 +416,7 @@ TEST_F(CSFilePool_test, UsePoolConcurrentGetAndRecycle) {
     }
 
     /* step 2. init filepool */
-    chunkFilePoolPtr_->Initialize(cfop);
+    ASSERT_TRUE(chunkFilePoolPtr_->Initialize(cfop));
 
     /* step 3. start multiple threads, get files from filePool to pool1  */
     std::vector<std::thread> threads;
@@ -365,7 +477,7 @@ TEST_F(CSFilePool_test, UsePoolConcurrentGetAndRecycle) {
     }
 }
 
-TEST_F(CSFilePool_test, WithoutPoolConcurrentGetAndRecycle) {
+TEST_P(CSFilePool_test, WithoutPoolConcurrentGetAndRecycle) {
     std::string filePool = "./cspooltest/filePool.meta";
     const std::string filePoolPath = FILEPOOL_DIR;
     FilePoolOptions cfop;
@@ -454,6 +566,75 @@ TEST_F(CSFilePool_test, WithoutPoolConcurrentGetAndRecycle) {
     }
 }
 
+TEST_P(CSFilePool_test, CleanChunkTest) {
+    std::string filePool = "./cspooltest/filePool.meta";
+    const std::string filePoolPath = FILEPOOL_DIR;
+
+    FilePoolOptions cfop;
+    cfop.fileSize = 4096;
+    cfop.metaPageSize = 4096;
+    cfop.blockSize = 4096;
+    memcpy(cfop.metaPath, filePool.c_str(), filePool.size());
+    strncpy(cfop.filePoolDir, FILEPOOL_DIR, strlen(FILEPOOL_DIR) + 1);
+
+    // CASE 1: initialize
+    ASSERT_TRUE(chunkFilePoolPtr_->Initialize(cfop));
+    auto currentStat = chunkFilePoolPtr_->GetState();
+    ASSERT_EQ(50, currentStat.dirtyChunksLeft);
+    ASSERT_EQ(50, currentStat.cleanChunksLeft);
+    ASSERT_EQ(100, chunkFilePoolPtr_->Size());
+
+    // CASE 2: disable clean, nothing happen
+    sleep(3);
+    currentStat = chunkFilePoolPtr_->GetState();
+    ASSERT_EQ(50, currentStat.dirtyChunksLeft);
+    ASSERT_EQ(50, currentStat.cleanChunksLeft);
+    ASSERT_EQ(100, chunkFilePoolPtr_->Size());
+
+    // CASE 3: enable clean, set iops=2
+    chunkFilePoolPtr_->UnInitialize();
+    cfop.needClean = true;
+    cfop.iops4clean = 2;  // clean 1 chunk every second
+    ASSERT_TRUE(chunkFilePoolPtr_->Initialize(cfop));
+    ASSERT_TRUE(chunkFilePoolPtr_->StartCleaning());
+    sleep(3);
+    ASSERT_TRUE(chunkFilePoolPtr_->StopCleaning());
+
+    currentStat = chunkFilePoolPtr_->GetState();
+    ASSERT_GE(currentStat.dirtyChunksLeft, 46);
+    ASSERT_LE(currentStat.dirtyChunksLeft, 47);
+    ASSERT_GE(currentStat.cleanChunksLeft, 53);
+    ASSERT_LE(currentStat.cleanChunksLeft, 54);
+    ASSERT_EQ(100, chunkFilePoolPtr_->Size());
+
+    // CASE 4: get clean chunk
+    char metapage[4096], data[8092];
+    memset(metapage, '2', sizeof(metapage));
+    for (int i = 1; i <= 100; i++) {
+        std::string filename = "test" + std::to_string(i);
+
+        int ret = chunkFilePoolPtr_->GetFile(filename, metapage, true);
+        ASSERT_EQ(0, ret);
+        ASSERT_EQ(100 - i, chunkFilePoolPtr_->Size());
+        ASSERT_TRUE(fsptr->FileExists(filename));
+
+        int fd = fsptr->Open(filename, O_RDWR);
+        ASSERT_GE(fd, 0);
+        int len = fsptr->Read(fd, data, 0, 8092);
+        ASSERT_EQ(8092, len);
+
+        for (int j = 0; j < 4096; j++) ASSERT_EQ(data[j], '2');
+        for (int j = 4096; j < 8092; j++) ASSERT_EQ(data[j], '\0');
+
+        ASSERT_EQ(0, fsptr->Close(fd));
+        ASSERT_EQ(0, fsptr->Delete(filename));
+    }
+}
+
+INSTANTIATE_TEST_CASE_P(CSFilePoolTest,
+                        CSFilePool_test,
+                        ::testing::Values(false, true));
+
 TEST(CSFilePool, GetFileDirectlyTest) {
     std::shared_ptr<FilePool> chunkFilePoolPtr_;
     std::shared_ptr<LocalFileSystem> fsptr;
@@ -481,9 +662,7 @@ TEST(CSFilePool, GetFileDirectlyTest) {
     strcpy(cspopt.filePoolDir, filePoolPath.c_str());  // NOLINT
 
     chunkFilePoolPtr_ = std::make_shared<FilePool>(fsptr);
-    if (chunkFilePoolPtr_ == nullptr) {
-        LOG(FATAL) << "allocate chunkfile pool failed!";
-    }
+    ASSERT_TRUE(chunkFilePoolPtr_);
     ASSERT_TRUE(chunkFilePoolPtr_->Initialize(cspopt));
     ASSERT_EQ(0, chunkFilePoolPtr_->Size());
 

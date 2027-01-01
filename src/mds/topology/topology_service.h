@@ -59,6 +59,12 @@ class TopologyServiceImpl : public TopologyService {
                       GetChunkServerInfoResponse* response,
                       google::protobuf::Closure* done);
 
+    void GetChunkServerInCluster(
+        google::protobuf::RpcController* cntl_base,
+        const GetChunkServerInClusterRequest* request,
+        GetChunkServerInClusterResponse* response,
+        google::protobuf::Closure* done) override;
+
     virtual void DeleteChunkServer(google::protobuf::RpcController* cntl_base,
                       const DeleteChunkServerRequest* request,
                       DeleteChunkServerResponse* response,
@@ -129,6 +135,32 @@ class TopologyServiceImpl : public TopologyService {
                       ListPhysicalPoolResponse* response,
                       google::protobuf::Closure* done);
 
+     virtual void ListPhysicalPoolsInPoolset(
+                      google::protobuf::RpcController* cntl_base,
+                      const ListPhysicalPoolsInPoolsetRequest* request,
+                      ListPhysicalPoolResponse* response,
+                      google::protobuf::Closure* done);
+
+    virtual void CreatePoolset(google::protobuf::RpcController* cntl_base,
+                      const PoolsetRequest* request,
+                      PoolsetResponse* response,
+                      google::protobuf::Closure* done);
+
+    virtual void ListPoolset(google::protobuf::RpcController* cntl_base,
+                      const ListPoolsetRequest* request,
+                      ListPoolsetResponse* response,
+                      google::protobuf::Closure* done);
+
+    virtual void DeletePoolset(google::protobuf::RpcController* cntl_base,
+                      const PoolsetRequest* request,
+                      PoolsetResponse* response,
+                      google::protobuf::Closure* done);
+
+    virtual void GetPoolset(google::protobuf::RpcController* cntl_base,
+                      const PoolsetRequest* request,
+                      PoolsetResponse* response,
+                      google::protobuf::Closure* done);
+
     virtual void CreateLogicalPool(google::protobuf::RpcController* cntl_base,
                       const CreateLogicalPoolRequest* request,
                       CreateLogicalPoolResponse* response,
@@ -155,6 +187,12 @@ class TopologyServiceImpl : public TopologyService {
         SetLogicalPoolResponse* response,
         google::protobuf::Closure* done);
 
+    virtual void SetLogicalPoolScanState(
+        google::protobuf::RpcController* cntl_base,
+        const SetLogicalPoolScanStateRequest* request,
+        SetLogicalPoolScanStateResponse* response,
+        google::protobuf::Closure* done);
+
     virtual void GetChunkServerListInCopySets(
                       google::protobuf::RpcController* cntl_base,
                       const GetChunkServerListInCopySetsRequest* request,
@@ -168,10 +206,15 @@ class TopologyServiceImpl : public TopologyService {
                       google::protobuf::Closure* done);
 
     virtual void GetCopySetsInCluster(
-                      google::protobuf::RpcController* cntl_base,
-                      const GetCopySetsInClusterRequest* request,
-                      GetCopySetsInClusterResponse* response,
-                      google::protobuf::Closure* done);
+        google::protobuf::RpcController* cntl_base,
+        const GetCopySetsInClusterRequest* request,
+        GetCopySetsInClusterResponse* response,
+        google::protobuf::Closure* done);
+
+    virtual void GetCopyset(google::protobuf::RpcController* cntl_base,
+                            const GetCopysetRequest* request,
+                            GetCopysetResponse* response,
+                            google::protobuf::Closure* done);
 
     virtual void GetClusterInfo(
                       google::protobuf::RpcController* cntl_base,
@@ -189,6 +232,11 @@ class TopologyServiceImpl : public TopologyService {
                       const ListUnAvailCopySetsRequest* request,
                       ListUnAvailCopySetsResponse* response,
                       google::protobuf::Closure* done);
+    virtual void ListChunkFormatStatus(
+        google::protobuf::RpcController* cntl_base,
+        const ListChunkFormatStatusRequest* request,
+        ListChunkFormatStatusResponse* response,
+        google::protobuf::Closure* done);
 
  private:
     std::shared_ptr<TopologyServiceManager> topology_;

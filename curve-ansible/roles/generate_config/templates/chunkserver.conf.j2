@@ -51,6 +51,7 @@ chunkserver.snapshot_throttle_throughput_bytes={{ chunkserver_snapshot_throttle_
 # 1/10秒的带宽是10MB，但是就过期了，在第2个1/10秒依然只能用10MB的带宽，而
 # 不是20MB的带宽
 chunkserver.snapshot_throttle_check_cycles={{ chunkserver_snapshot_throttle_check_cycles }}
+chunkserver.max_inflight_requests={{ chunkserver_max_inflight_requests }}
 
 #
 # Testing purpose settings
@@ -88,7 +89,6 @@ copyset.raft_meta_uri={{ chunkserver_copyset_raft_meta_uri }}
 copyset.raft_snapshot_uri={{ chunkserver_copyset_raft_snapshot_uri }}
 # copyset回收目录
 copyset.recycler_uri={{ chunkserver_copyset_recycler_uri }}
-copyset.max_inflight_requests={{ chunkserver_copyset_max_inflight_requests }}
 # chunkserver启动时，copyset并发加载的阈值,为0则表示不做限制
 copyset.load_concurrency={{ chunkserver_copyset_load_concurrency }}
 # 检查copyset是否加载完成出现异常时的最大重试次数
@@ -98,6 +98,19 @@ copyset.check_retrytimes={{ chunkserver_copyset_check_retrytimes }}
 copyset.finishload_margin={{ chunkserver_copyset_finishload_margin }}
 # 循环判定copyset是否加载完成的内部睡眠时间
 copyset.check_loadmargin_interval_ms={{ chunkserver_copyset_check_loadmargin_interval_ms }}
+# scan copyset interval
+copyset.scan_interval_sec={{ chunkserver_copyset_scan_interval_sec }}
+# the size each scan 4MB
+copyset.scan_size_byte={{ chunkserver_copyset_scan_size_byte }}
+# the follower send scanmap to leader rpc timeout
+copyset.scan_rpc_timeout_ms={{ chunkserver_copyset_scan_rpc_timeout_ms }}
+# the follower send scanmap to leader rpc retry times
+copyset.scan_rpc_retry_times={{ chunkserver_copyset_scan_rpc_retry_times }}
+# the follower send scanmap to leader rpc retry interval
+copyset.scan_rpc_retry_interval_us={{ chunkserver_copyset_scan_rpc_retry_interval_us }}
+copyset.enable_odsync_when_open_chunkfile={{ chunkserver_copyset_enable_odsync_when_open_chunkfile }}
+copyset.synctimer_interval_ms={{ chunkserver_copyset_synctimer_interval_ms }}
+copyset.check_syncing_interval_ms={{ chunkserver_copyset_check_syncing_interval_ms }}
 
 #
 # Clone settings
@@ -123,6 +136,8 @@ curve.root_password={{ curve_root_password }}
 curve.config_path={{ chunkserver_client_config_path }}
 # s3配置文件
 s3.config_path={{ chunkserver_s3_config_path }}
+# Curve File time to live
+curve.curve_file_timeout_s={{ curve_file_timeout_s }}
 
 #
 # Local FileSystem settings
@@ -170,6 +185,12 @@ chunkfilepool.chunk_file_pool_dir={{ chunkserver_chunkfilepool_chunk_file_pool_d
 chunkfilepool.cpmeta_file_size={{ chunkserver_chunkfilepool_cpmeta_file_size }}
 # chunkfilepool get chunk最大重试次数
 chunkfilepool.retry_times=5
+# Enable clean chunk
+chunkfilepool.clean.enable={{ chunkserver_chunkfilepool_clean_enable }}
+# The bytes per write for cleaning chunk (max: 1MB)
+chunkfilepool.clean.bytes_per_write={{ chunkserver_chunkfilepool_clean_bytes_per_write }}
+# The throttle iops for cleaning chunk (4KB/IO)
+chunkfilepool.clean.throttle_iops={{ chunkserver_chunkfilepool_clean_throttle_iops }}
 
 #
 # WAL file pool

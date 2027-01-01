@@ -33,8 +33,9 @@
 #include "src/fs/fs_common.h"
 #include "src/common/timeutility.h"
 #include "src/chunkserver/heartbeat.h"
-#include "src/chunkserver/uri_paser.h"
+#include "src/common/uri_parser.h"
 #include "src/chunkserver/heartbeat_helper.h"
+#include "src/common/curve_version.h"
 
 using curve::fs::FileSystemInfo;
 
@@ -59,7 +60,7 @@ int Heartbeat::Init(const HeartbeatOptions &options) {
     options_ = options;
 
     butil::ip_t csIp;
-    storePath_ = UriParser::GetPathFromUri(options_.storeUri);
+    storePath_ = curve::common::UriParser::GetPathFromUri(options_.storeUri);
     if (butil::str2ip(options_.ip.c_str(), &csIp) < 0) {
         LOG(ERROR) << "Invalid Chunkserver IP provided: " << options_.ip;
         return -1;
@@ -92,10 +93,14 @@ int Heartbeat::Init(const HeartbeatOptions &options) {
 
     // 获取当前unix时间戳
     startUpTime_ = ::curve::common::TimeUtility::GetTimeofDaySec();
+
+    // init scanManager
+    scanMan_ = options.scanManager;
     return 0;
 }
 
 int Heartbeat::Run() {
+    // start scan thread
     hbThread_ = Thread(&Heartbeat::HeartbeatWorker, this);
     return 0;
 }
@@ -113,7 +118,7 @@ int Heartbeat::Stop() {
 
 int Heartbeat::Fini() {
     Stop();
-
+    // stop scan thread
     LOG(INFO) << "Heartbeat manager cleaned up.";
     return 0;
 }
@@ -144,6 +149,18 @@ int Heartbeat::BuildCopysetInfo(curve::mds::heartbeat::CopySetInfo* info,
     info->set_logicalpoolid(poolId);
     info->set_copysetid(copysetId);
     info->set_epoch(copyset->GetConfEpoch());
+
+    // for scan
+    info->set_scaning(copyset->GetScan());
+    if (copyset->GetLastScan() > 0) {
+        info->set_lastscansec(copyset->GetLastScan());
+    }
+    auto failedScanMaps = copyset->GetFailedScanMap();
+    if (!failedScanMaps.empty()) {
+        for (auto &map : failedScanMaps) {
+            info->add_scanmap()->CopyFrom(map);
+        }
+    }
 
     std::vector<Peer> peers;
     copyset->ListPeers(&peers);
@@ -245,13 +262,27 @@ int Heartbeat::BuildRequest(HeartbeatRequest* req) {
                                 * walSegmentFileSize;
     uint64_t trashedChunkSize = metric->GetChunkTrashedCount() * chunkFileSize;
     uint64_t leftChunkSize = metric->GetChunkLeftCount() * chunkFileSize;
+
     // leftWalSegmentSize will be 0 when CHUNK and WAL share file pool
     uint64_t leftWalSegmentSize = metric->GetWalSegmentLeftCount()
                                 * walSegmentFileSize;
+    uint64_t chunkPoolSize = options_.chunkFilePool->Size() *
+                options_.chunkFilePool->GetFilePoolOpt().fileSize;
 
+    // compute format progress rate.
+    const ChunkFormatStat& formatStat =
+        options_.chunkFilePool->GetChunkFormatStat();  // NOLINT
+
+    stats->set_chunkfilepoolsize(chunkPoolSize);
     stats->set_chunksizeusedbytes(usedChunkSize+usedWalSegmentSize);
     stats->set_chunksizeleftbytes(leftChunkSize+leftWalSegmentSize);
     stats->set_chunksizetrashedbytes(trashedChunkSize);
+    if (formatStat.preAllocateNum != 0) {
+        stats->set_chunkfilepoolformatpercent(
+            100 * formatStat.allocateChunkNum / formatStat.preAllocateNum);
+    } else {
+        stats->set_chunkfilepoolformatpercent(100);
+    }
     req->set_allocated_stats(stats);
 
     size_t cap, avail;
@@ -285,6 +316,7 @@ int Heartbeat::BuildRequest(HeartbeatRequest* req) {
         }
     }
     req->set_leadercount(leaders);
+    req->set_version(curve::common::CurveVersion());
 
     return 0;
 }
@@ -370,7 +402,8 @@ int Heartbeat::SendHeartbeat(const HeartbeatRequest& request,
             cntl.ErrorCode() == brpc::ELOGOFF ||
             cntl.ErrorCode() == brpc::ERPCTIMEDOUT) {
             LOG(WARNING) << "current mds: " << mdsEps_[inServiceIndex_]
-                         << " is shutdown or going to quit";
+                         << " is shutdown or going to quit,"
+                         << cntl.ErrorText();
             inServiceIndex_ = (inServiceIndex_ + 1) % mdsEps_.size();
             LOG(INFO) << "next heartbeat switch to "
                       << mdsEps_[inServiceIndex_];
@@ -485,6 +518,51 @@ int Heartbeat::ExecTask(const HeartbeatResponse& response) {
                         << ToGroupIdStr(conf.logicalpoolid(), conf.copysetid())
                         << " failed";
                 }
+            }
+            break;
+
+        case curve::mds::heartbeat::START_SCAN_PEER:
+            {
+                ConfigChangeType type;
+                Configuration tmpConf;
+                Peer peer;
+                LogicPoolID poolId = conf.logicalpoolid();
+                CopysetID copysetId = conf.copysetid();
+                int ret = copyset->GetConfChange(&type, &tmpConf, &peer);
+                // if copyset happen conf change, can't scan and wait retry
+                if (0 != ret) {
+                    LOG(ERROR) << "Failed to get config change state of copyset"
+                               << ToGroupIdStr(poolId, copysetId);
+                    return ret;
+                }  else if (type != curve::mds::heartbeat::NONE) {
+                    LOG(INFO) << "drop scan peer request to copyset: "
+                              << ToGroupIdStr(poolId, copysetId)
+                              << " because exist config"
+                              << " ConfigChangeType: " << type;
+                }  else {
+                    LOG(INFO) << "Scan peer "
+                              << conf.configchangeitem().address()
+                              << "to copyset "
+                              << ToGroupIdStr(poolId, copysetId);
+                    scanMan_->Enqueue(poolId, copysetId);
+                }
+            }
+            break;
+
+        case curve::mds::heartbeat::CANCEL_SCAN_PEER:
+            {
+                // todo Abnormal scenario
+                LogicPoolID poolId = conf.logicalpoolid();
+                CopysetID copysetId = conf.copysetid();
+                int ret = scanMan_->CancelScanJob(poolId, copysetId);
+                if (ret < 0) {
+                    LOG(ERROR) << "cancel scan peer failed, "
+                               << "peer address: "
+                               << conf.configchangeitem().address()
+                               << "copyset groupId: "
+                               << ToGroupIdStr(poolId, copysetId);
+                }
+                return ret;
             }
             break;
 

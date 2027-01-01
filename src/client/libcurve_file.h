@@ -28,13 +28,13 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <memory>
 
 #include "include/client/libcurve.h"
 #include "src/client/client_common.h"
-#include "src/client/config_info.h"
 #include "src/client/file_instance.h"
 #include "src/common/concurrent/rw_lock.h"
-#include "src/common/uuid.h"
+#include "src/client/chunkserver_broadcaster.h"
 
 // TODO(tongguangxun) :添加关键函数trace功能
 namespace curve {
@@ -42,19 +42,6 @@ namespace client {
 
 using curve::common::BthreadRWLock;
 
-class LoggerGuard {
- public:
-    explicit LoggerGuard(const std::string& confpath) {
-        InitInternal(confpath);
-    }
-
-    ~LoggerGuard() { google::ShutdownGoogleLogging(); }
-
- private:
-    static void InitInternal(const std::string& confpath);
-};
-
-// FileClient是vdisk的管理类，一个QEMU对应多个vdisk
 class FileClient {
  public:
     FileClient();
@@ -74,20 +61,7 @@ class FileClient {
      */
     virtual int Open(const std::string& filename,
                      const UserInfo_t& userinfo,
-                     std::string* sessionId = nullptr);
-
-    /**
-     * 重新打开文件
-     * @param: filename文件名
-     * @param: sessionId是上次打开该文件时返回的sessionId
-     * @param: userInfo是操作文件的用户信息
-     * @return: 返回文件fd
-     */
-
-    virtual int ReOpen(const std::string& filename,
-                       const std::string& sessionId,
-                       const UserInfo& userInfo,
-                       std::string* newSessionId);
+                     const OpenFlags& openflags = {});
 
     /**
      * 打开文件，这个打开只是创建了一个fd，并不与mds交互，没有session续约
@@ -102,6 +76,17 @@ class FileClient {
                               bool disableStripe = false);
 
     /**
+     * @brief increase epoch
+     *
+     * @param filename file name
+     * @param userinfo user info
+     *
+     * @return 0 for success, -1 for fail
+     */
+    int IncreaseEpoch(const std::string& filename,
+                      const UserInfo_t& userinfo);
+
+    /**
      * 创建文件
      * @param: filename文件名
      * @param: userinfo是当前打开或创建时携带的user信息
@@ -114,19 +99,10 @@ class FileClient {
                        size_t size);
 
     /**
-     * create file with stripe
-     * @param: filename file name
-     * @param: userinfo user info
-     * @param: size file size
-     * @param: stripeUnit block in stripe size
-     * @param  stripeCount stripe count in one stripe
+     * Create file with parameters
      * @return: success return 0,  fail return less than 0
-     *
      */
-    virtual int Create2(const std::string& filename,
-                        const UserInfo_t& userinfo,
-                        size_t size, uint64_t stripeUnit,
-                        uint64_t stripeCount);
+    virtual int Create2(const CreateFileContext& context);
 
     /**
      * 同步模式读
@@ -149,6 +125,16 @@ class FileClient {
     virtual int Write(int fd, const char* buf, off_t offset, size_t length);
 
     /**
+     * @brief Synchronous discard operation
+     * @param fd file descriptor
+     * @param offset discard offset
+     * @param length discard length
+     * @return On success, returns 0.
+     *         On error, returns a negative value.
+     */
+    virtual int Discard(int fd, off_t offset, size_t length);
+
+    /**
      * 异步模式读
      * @param: fd为当前open返回的文件描述符
      * @param: aioctx为异步读写的io上下文，保存基本的io信息
@@ -167,6 +153,14 @@ class FileClient {
      */
     virtual int AioWrite(int fd, CurveAioContext* aioctx,
                          UserDataType dataType = UserDataType::RawBuffer);
+
+    /**
+     * @brief Asynchronous discard operation
+     * @param fd file descriptor
+     * @param aioctx async request context
+     * @return 0 means success, otherwise it means failure
+     */
+    virtual int AioDiscard(int fd, CurveAioContext* aioctx);
 
     /**
      * 重命名文件
@@ -243,6 +237,15 @@ class FileClient {
                          const UserInfo_t& userinfo,
                          FileStatInfo* finfo);
 
+     /**
+      * stat file
+      * @param: fd is file descriptor.
+      * @param: finfo is an output para, carry the base info of current file.
+      * @return: returns int::ok if success, 
+      *          otherwise returns an error code less than 0
+      */
+    virtual int StatFile(int fd, FileStatInfo* finfo);
+
     /**
      * 变更owner
      * @param: filename待变更的文件名
@@ -288,6 +291,9 @@ class FileClient {
      */
     int GetFileInfo(int fd, FInfo* finfo);
 
+    // List all poolsets' name in cluster
+    std::vector<std::string> ListPoolset();
+
     /**
      * 测试使用，获取当前挂载文件数量
      * @return 返回当前挂载文件数量
@@ -296,38 +302,10 @@ class FileClient {
         return openedFileNum_.get_value();
     }
 
-    /**
-     * test use, set the mdsclient_
-     */
-    void SetMdsClient(MDSClient* client) {
-        mdsClient_ = client;
-    }
-
-    /**
-     * test use, set the clientconfig_
-     */
-    void SetClientConfig(ClientConfig cfg) {
-        clientconfig_ = cfg;
-    }
-
-    const ClientConfig& GetClientConfig() {
-        return clientconfig_;
-    }
-
-    /**
-     * test use, get the fileserviceMap_
-     */
-    std::unordered_map<int, FileInstance*>& GetFileServiceMap() {
-        return fileserviceMap_;
-    }
-
  private:
-    bool StartDummyServer();
+    static void BuildFileStatInfo(const FInfo_t &fi, FileStatInfo *finfo);
 
-    bool CheckAligned(off_t offset, size_t length) {
-        return (offset % IO_ALIGNED_BLOCK_SIZE == 0) &&
-               (length % IO_ALIGNED_BLOCK_SIZE == 0);
-    }
+    bool StartDummyServer();
 
  private:
     BthreadRWLock rwlock_;
@@ -337,12 +315,19 @@ class FileClient {
 
     // 每个vdisk都有一个FileInstance，通过返回的fd映射到对应的instance
     std::unordered_map<int, FileInstance*> fileserviceMap_;
+    // <filename, FileInstance>
+    std::unordered_map<std::string, FileInstance*> fileserviceFileNameMap_;
 
     // FileClient配置
     ClientConfig clientconfig_;
 
     // fileclient对应的全局mdsclient
-    MDSClient* mdsClient_;
+    std::shared_ptr<MDSClient> mdsClient_;
+
+    // chunkserver client
+    std::shared_ptr<ChunkServerClient> csClient_;
+    // chunkserver broadCaster
+    std::shared_ptr<ChunkServerBroadCaster> csBroadCaster_;
 
     // 是否初始化成功
     bool inited_;

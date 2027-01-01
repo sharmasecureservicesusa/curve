@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <utility>
 
 #include "src/snapshotcloneserver/snapshot/snapshot_core.h"
 #include "src/snapshotcloneserver/clone/clone_core.h"
@@ -36,6 +37,7 @@
 #include "src/snapshotcloneserver/clone/clone_service_manager.h"
 #include "src/snapshotcloneserver/common/config.h"
 #include "src/kvstorageclient/etcd_client.h"
+#include "src/common/concurrent/dlock.h"
 
 using ::curve::kvstorage::KVStorageClient;
 
@@ -77,6 +79,9 @@ class MockSnapshotCore : public SnapshotCore {
 
     MOCK_METHOD1(HandleCancelUnSchduledSnapshotTask,
         int(std::shared_ptr<SnapshotTaskInfo> task));
+
+    MOCK_METHOD1(HandleCancelScheduledSnapshotTask,
+                 int(std::shared_ptr<SnapshotTaskInfo> task));
 };
 
 class MockSnapshotCloneMetaStore : public SnapshotCloneMetaStore {
@@ -84,6 +89,7 @@ class MockSnapshotCloneMetaStore : public SnapshotCloneMetaStore {
     MOCK_METHOD1(AddSnapshot, int(const SnapshotInfo &snapinfo));
     MOCK_METHOD1(DeleteSnapshot, int(const UUID &uuid));
     MOCK_METHOD1(UpdateSnapshot, int(const SnapshotInfo &snapinfo));
+    MOCK_METHOD2(CASSnapshot, int(const UUID&, CASFunc));
     MOCK_METHOD2(GetSnapshotInfo,
         int(const UUID &uuid, SnapshotInfo *info));
     MOCK_METHOD2(GetSnapshotList,
@@ -189,7 +195,7 @@ class MockCurveFsClient : public CurveFsClient {
         int(const ChunkIDInfo &cidinfo,
         ChunkInfoDetail *chunkInfo));
 
-    MOCK_METHOD9(CreateCloneFile,
+    MOCK_METHOD10(CreateCloneFile,
         int(const std::string &source,
         const std::string &filename,
         const std::string &user,
@@ -198,6 +204,7 @@ class MockCurveFsClient : public CurveFsClient {
         uint32_t chunkSize,
         uint64_t stripeUnit,
         uint64_t stripeCount,
+        const std::string& poolset,
         FInfo* fileInfo));
 
     MOCK_METHOD6(CreateCloneChunk,
@@ -303,10 +310,11 @@ class MockCloneServiceManager : public CloneServiceManager {
         CloneServiceManager(nullptr, nullptr, nullptr) {}
     ~MockCloneServiceManager() {}
 
-    MOCK_METHOD6(CloneFile,
+    MOCK_METHOD7(CloneFile,
         int(const UUID &source,
         const std::string &user,
         const std::string &destination,
+        const std::string &poolset,
         bool lazyFlag,
         std::shared_ptr<CloneClosure> entity,
         TaskIdType *taskId));
@@ -356,12 +364,13 @@ class MockCloneServiceManager : public CloneServiceManager {
 
 class MockCloneCore : public CloneCore {
  public:
-    MOCK_METHOD6(CloneOrRecoverPre,
+    MOCK_METHOD7(CloneOrRecoverPre,
         int(const UUID &source,
         const std::string &user,
         const std::string &destination,
         bool lazyFlag,
         CloneTaskType taskType,
+        std::string poolset,
         CloneInfo *info));
 
     MOCK_METHOD1(HandleCloneOrRecoverTask,
@@ -420,6 +429,8 @@ class MockKVStorageClient : public KVStorageClient {
     MOCK_METHOD2(Get, int(const std::string&, std::string*));
     MOCK_METHOD3(List,
         int(const std::string&, const std::string&, std::vector<std::string>*));
+    MOCK_METHOD3(List, int(const std::string&, const std::string&,
+                           std::vector<std::pair<std::string, std::string>>*));
     MOCK_METHOD1(Delete, int(const std::string&));
     MOCK_METHOD1(TxnN, int(const std::vector<Operation>&));
     MOCK_METHOD3(CompareAndSwap, int(const std::string&, const std::string&,
@@ -436,6 +447,14 @@ class MockKVStorageClient : public KVStorageClient {
     MOCK_METHOD3(PutRewithRevision, int(const std::string &,
         const std::string &, int64_t *));
     MOCK_METHOD2(DeleteRewithRevision, int(const std::string &, int64_t *));
+};
+
+class MockDLock : public DLock {
+ public:
+    explicit MockDLock(const DLockOpts& opts) : DLock(opts) {}
+    MOCK_METHOD0(Init, int64_t());
+    MOCK_METHOD0(Lock, int());
+    MOCK_METHOD0(UnLock, int());
 };
 
 }  // namespace snapshotcloneserver

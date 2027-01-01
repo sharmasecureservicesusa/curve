@@ -42,12 +42,14 @@ using curve::fs::LocalFsFactory;
 
 const uint64_t kMB = 1024 * 1024;
 const ChunkSizeType CHUNK_SIZE = 16 * kMB;
-
+static constexpr uint32_t kOpRequestAlignSize = 4096;
 
 #define BASIC_TEST_CHUNK_SERVER_PORT "9078"
 #define KB 1024
 
-static char *chunkServerParams[1][16] = {
+const char* kFakeMdsAddr = "127.0.0.1:9079";
+
+static const char *chunkServerParams[1][16] = {
     { "chunkserver", "-chunkServerIp=127.0.0.1",
       "-chunkServerPort=" BASIC_TEST_CHUNK_SERVER_PORT,
       "-chunkServerStoreUri=local://./" BASIC_TEST_CHUNK_SERVER_PORT "/",
@@ -93,13 +95,17 @@ class ChunkServerIoTest : public testing::Test {
         cg1_.SetKV("copyset.election_timeout_ms", "3000");
         cg1_.SetKV("copyset.snapshot_interval_s", "60");
         cg1_.SetKV("chunkfilepool.enable_get_chunk_from_pool", "true");
+        cg1_.SetKV("chunkfilepool.allocated_by_percent", "false");
         externalIp_ = butil::my_ip_cstr();
         cg1_.SetKV("global.external_ip", externalIp_);
         cg1_.SetKV("global.enable_external_server", "true");
+        cg1_.SetKV("mds.listen.addr", kFakeMdsAddr);
+        cg1_.SetKV("global.meta_page_size", "4096");
+        cg1_.SetKV("global.block_size", "4096");
         ASSERT_TRUE(cg1_.Generate());
 
         paramsIndexs_[PeerCluster::PeerToId(peer1_)] = 0;
-        params_.push_back(chunkServerParams[0]);
+        params_.push_back(const_cast<char**>(chunkServerParams[0]));
 
         // 初始化chunkfilepool，这里会预先分配一些chunk
         lfs_ = LocalFsFactory::CreateFs(FileSystemType::EXT4, "");
@@ -107,8 +113,9 @@ class ChunkServerIoTest : public testing::Test {
                    "/chunkfilepool/";
         metaDir_ = "./" + std::to_string(PeerCluster::PeerToId(peer1_)) +
                    "/chunkfilepool.meta";
-        FilePoolHelper::PersistEnCodeMetaInfo(lfs_, kChunkSize, kPageSize,
-                                                   poolDir_, metaDir_);
+
+        FilePoolMeta meta(kChunkSize, kPageSize, poolDir_);
+        FilePoolHelper::PersistEnCodeMetaInfo(lfs_, meta, metaDir_);
         allocateChunk(lfs_, kChunkNum, poolDir_, kChunkSize);
     }
 
@@ -153,16 +160,16 @@ class ChunkServerIoTest : public testing::Test {
 
     void TestBasicIO(std::shared_ptr<ChunkServiceVerify> verify) {
         uint64_t chunkId = 1;
-        off_t offset = 0;
         int length = kOpRequestAlignSize;
-        int ret = 0;
         const SequenceNum sn1 = 1;
         std::string data(length * 4, 0);
-        // 用例初始化时chunk文件以'0'填充，因此这里同样以'0'填充
-        std::string chunkData(kChunkSize, '0');
+        // Now we will zeroing chunk file, even though it fill '0' in start
+        std::string chunkData(kChunkSize, '\0');
+
         std::string leader = "";
         PeerCluster cluster("InitShutdown-cluster", logicPoolId_, copysetId_,
                         peers_, params_, paramsIndexs_);
+        ASSERT_EQ(0, cluster.StartFakeTopoloyService(kFakeMdsAddr));
         ASSERT_EQ(0, InitCluster(&cluster));
 
         /* 场景一：新建的文件，Chunk文件不存在 */
@@ -208,9 +215,7 @@ class ChunkServerIoTest : public testing::Test {
         const SequenceNum sn1 = 1;
         const SequenceNum sn2 = 2;
         const SequenceNum sn3 = 3;
-        off_t offset = 0;
         int length = kOpRequestAlignSize;
-        int ret = 0;
         std::string data(length * 4, 0);
         std::string chunkData1a(kChunkSize, 0);  // chunk1版本1预期数据
         std::string chunkData1b(kChunkSize, 0);  // chunk1版本2预期数据
@@ -219,6 +224,7 @@ class ChunkServerIoTest : public testing::Test {
         std::string leader = "";
         PeerCluster cluster("InitShutdown-cluster", logicPoolId_, copysetId_,
                         peers_, params_, paramsIndexs_);
+        ASSERT_EQ(0, cluster.StartFakeTopoloyService(kFakeMdsAddr));
         ASSERT_EQ(0, InitCluster(&cluster));
 
         // 构造初始环境

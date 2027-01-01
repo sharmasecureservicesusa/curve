@@ -30,6 +30,7 @@
 #include <vector>
 #include <unordered_map>
 #include <memory>
+#include <condition_variable>
 
 #include "include/curve_compiler_specific.h"
 #include "include/chunkserver/chunkserver_common.h"
@@ -46,19 +47,22 @@ using curve::fs::LocalFileSystem;
 using ::curve::common::Atomic;
 using CSChunkFilePtr = std::shared_ptr<CSChunkFile>;
 
-inline void TrivialDeleter(void* ptr) {}
+inline void TrivialDeleter(void* /*ptr*/) {}
 
 /**
  * DataStore configuration parameters
  * baseDir: Directory path managed by DataStore
  * chunkSize: The size of the chunk file or snapshot file in the DataStore
- * pageSize: the size of the smallest read-write unit
+ * blockSize: the size of the smallest read-write unit
+ * metaPageSize: meta page size for chunk
  */
 struct DataStoreOptions {
     std::string                         baseDir;
     ChunkSizeType                       chunkSize;
-    PageSizeType                        pageSize;
+    ChunkSizeType                       blockSize;
+    PageSizeType                        metaPageSize;
     uint32_t                            locationLimit;
+    bool                                enableOdsyncWhenOpenChunkFile;
 };
 
 /**
@@ -94,7 +98,8 @@ using ChunkMap = std::unordered_map<ChunkID, CSChunkFilePtr>;
 // use read-write lock to protect the map operation
 class CSMetaCache {
  public:
-    CSMetaCache() {}
+    CSMetaCache() : cvar_(nullptr),
+        sumChunkRate_(std::make_shared<std::atomic<uint64_t>>()) {}
     virtual ~CSMetaCache() {}
 
     ChunkMap GetMap() {
@@ -115,6 +120,7 @@ class CSMetaCache {
        // When two write requests are concurrently created to create a chunk
        // file, return the first set chunkFile
         if (chunkMap_.find(id) == chunkMap_.end()) {
+            chunkFile->SetSyncInfo(sumChunkRate_, cvar_);
             chunkMap_[id] = chunkFile;
         }
         return chunkMap_[id];
@@ -132,7 +138,19 @@ class CSMetaCache {
         chunkMap_.clear();
     }
 
+    void SetCondPtr(std::shared_ptr<std::condition_variable> cond) {
+        cvar_ = cond;
+    }
+
+    void SetSyncChunkLimits(const uint64_t limits, const uint64_t threshold) {
+        CSChunkFile::syncChunkLimits_ = limits;
+        CSChunkFile::syncThreshold_ = threshold;
+    }
+
  private:
+    std::shared_ptr<std::condition_variable> cvar_;
+    // sum of all chunks rate
+    std::shared_ptr<std::atomic<uint64_t>> sumChunkRate_;
     RWLock      rwLock_;
     ChunkMap    chunkMap_;
 };
@@ -187,6 +205,19 @@ class CSDataStore {
                                   char * buf,
                                   off_t offset,
                                   size_t length);
+
+    /**
+     * Read the metadata of the current chunk
+     * @param id: the chunk id to be read
+     * @param sn: used to record trace, not used in actual logic processing,
+     *             indicating the sequence number of the current user file
+     * @param buf: the content of the data read
+     * @return: return error code
+     */
+    virtual CSErrorCode ReadChunkMetaPage(ChunkID id,
+                                          SequenceNum sn,
+                                          char * buf);
+
     /**
      * Read the data of the specified sequence, it may read the current
      * chunk file, or it may read the snapshot file
@@ -222,6 +253,10 @@ class CSDataStore {
                                 size_t length,
                                 uint32_t* cost,
                                 const std::string & cloneSourceLocation = "");
+
+
+    virtual CSErrorCode SyncChunk(ChunkID id);
+
 
     // Deprecated, only use for unit & integration test
     virtual CSErrorCode WriteChunk(
@@ -291,6 +326,16 @@ class CSDataStore {
      */
     virtual DataStoreStatus GetStatus();
 
+    virtual ChunkMap GetChunkMap();
+
+    void SetCacheCondPtr(std::shared_ptr<std::condition_variable> cond) {
+        metaCache_.SetCondPtr(cond);
+    }
+
+    void SetCacheLimits(const uint64_t limit, const uint64_t threshold) {
+        metaCache_.SetSyncChunkLimits(limit, threshold);
+    }
+
  private:
     CSErrorCode loadChunkFile(ChunkID id);
     CSErrorCode CreateChunkFile(const ChunkOptions & ops,
@@ -300,7 +345,8 @@ class CSDataStore {
     // The size of each chunk
     ChunkSizeType chunkSize_;
     // page size, which is the smallest atomic read and write unit
-    PageSizeType pageSize_;
+    ChunkSizeType blockSize_;
+    PageSizeType metaPageSize_;
     // clone chunk location length limit
     uint32_t locationLimit_;
     // datastore management directory
@@ -314,6 +360,8 @@ class CSDataStore {
     std::shared_ptr<LocalFileSystem> lfs_;
     // internal statistics of datastore
     DataStoreMetricPtr metric_;
+    // enable O_DSYNC When Open ChunkFile
+    bool enableOdsyncWhenOpenChunkFile_;
 };
 
 }  // namespace chunkserver

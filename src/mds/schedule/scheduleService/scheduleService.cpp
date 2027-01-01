@@ -20,6 +20,7 @@
  * Author: lixiaocui
  */
 
+#include <sstream>
 #include <vector>
 #include <map>
 #include "src/mds/schedule/scheduleService/scheduleService.h"

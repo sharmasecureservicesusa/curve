@@ -21,13 +21,14 @@
  *          2018/08/30  Wenyu Zhou   Initial version
  */
 
-#include "src/common/configuration.h"
-
 #include <glog/logging.h>
-#include <iostream>
-#include <fstream>
-#include <sstream>
 #include <algorithm>
+#include <fstream>
+#include <iostream>
+#include <sstream>
+
+#include "src/common/configuration.h"
+#include "src/common/string_util.h"
 
 namespace curve {
 namespace common {
@@ -38,19 +39,22 @@ bool Configuration::LoadConfig() {
     if (cFile.is_open()) {
         std::string line;
         while (getline(cFile, line)) {
-            // FIXME: may not remove middle spaces
-            line.erase(std::remove_if(line.begin(), line.end(), isspace),
-                       line.end());
-            if (line[0] == '#' || line.empty())
-                continue;
+            Trim(line);
+            if (line.empty() || line[0] == '#') continue;
 
             int delimiterPos = line.find("=");
             std::string key = line.substr(0, delimiterPos);
-            std::string value = line.substr(delimiterPos + 1);
+            Trim(key);
+
+            int commentPos = line.find("#");
+            std::string value = line.substr(delimiterPos + 1,
+                                            commentPos - delimiterPos - 1);
+            Trim(value);
             SetValue(key, value);
         }
     } else {
-        LOG(ERROR) << "Open config file '" << confFile_ << "' failed";
+        LOG(ERROR) << "Open config file '" << confFile_ << "' failed: "
+                   << strerror(errno);
         return false;
     }
 
@@ -177,6 +181,11 @@ void Configuration::SetIntValue(const std::string &key, const int value) {
 
 void Configuration::SetUInt64Value(
     const std::string &key, const uint64_t value) {
+    SetValue(key, std::to_string(value));
+}
+
+void Configuration::SetUInt32Value(const std::string &key,
+                                   const uint32_t value) {
     SetValue(key, std::to_string(value));
 }
 

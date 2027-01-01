@@ -94,10 +94,10 @@ TEST(ClientSession, LeaseTaskTest) {
     UserInfo_t userinfo;
     userinfo.owner = "userinfo";
 
-    MDSClient mdsclient;
-    mdsclient.Initialize(cc.GetFileServiceOption().metaServerOpt);
-    ASSERT_TRUE(fileinstance.Initialize(filename, &mdsclient, userinfo,
-                                        cc.GetFileServiceOption()));
+    std::shared_ptr<MDSClient> mdsclient = std::make_shared<MDSClient>();
+    mdsclient->Initialize(cc.GetFileServiceOption().metaServerOpt);
+    ASSERT_TRUE(fileinstance.Initialize(
+        filename, mdsclient, userinfo, OpenFlags{}, cc.GetFileServiceOption()));
 
     brpc::Server server;
     FakeMDSCurveFSService* curvefsservice = mds.GetMDSService();
@@ -148,7 +148,7 @@ TEST(ClientSession, LeaseTaskTest) {
     curvefsservice->SetRefreshSession(refreshfakeret, refresht);
 
     // 3. open the file
-    int openret = fileinstance.Open(filename, userinfo);
+    int openret = fileinstance.Open();
     ASSERT_EQ(openret, LIBCURVE_ERROR::OK);
 
     // 4. wait for refresh
@@ -158,8 +158,6 @@ TEST(ClientSession, LeaseTaskTest) {
             refreshcv.wait(lk);
         }
     }
-
-    auto iomanager = fileinstance.GetIOManager4File();
 
     curve::client::LeaseExecutor* lease = fileinstance.GetLeaseExecutor();
 
@@ -326,7 +324,7 @@ TEST(ClientSession, LeaseTaskTest) {
 std::string mdsMetaServerAddr = "127.0.0.1:9101";     // NOLINT
 uint32_t segment_size = 1 * 1024 * 1024 * 1024ul;   // NOLINT
 uint32_t chunk_size = 4 * 1024 * 1024;   // NOLINT
-std::string configpath = "./test/client/client_session.conf";   // NOLINT
+std::string configpath = "./test/client/configs/client_session.conf";   // NOLINT
 
 const std::vector<std::string> clientConf {
     std::string("mds.listen.addr=127.0.0.1:9101,127.0.0.1:9102"),

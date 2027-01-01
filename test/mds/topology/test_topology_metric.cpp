@@ -38,6 +38,7 @@ using ::testing::_;
 using ::testing::AnyOf;
 using ::testing::SetArgPointee;
 using ::testing::Invoke;
+using ::testing::DoAll;
 
 class TestTopologyMetric : public ::testing::Test {
  public:
@@ -70,6 +71,18 @@ class TestTopologyMetric : public ::testing::Test {
         testObj_ = nullptr;
     }
 
+    void PrepareAddPoolset(PoolsetIdType pid = 0x61,
+                           const std::string& name = "ssdPoolset1",
+                           const std::string& type = "SSD",
+                           const std::string& desc = "descPoolset") {
+        Poolset poolset(pid, name, type, desc);
+        EXPECT_CALL(*storage_, StoragePoolset(_))
+            .WillOnce(Return(true));
+
+        int ret = topology_->AddPoolset(poolset);
+        ASSERT_EQ(kTopoErrCodeSuccess, ret);
+    }
+
     void PrepareAddLogicalPool(PoolIdType id = 0x01,
             const std::string &name = "testLogicalPool",
             PoolIdType phyPoolId = 0x11,
@@ -86,6 +99,7 @@ class TestTopologyMetric : public ::testing::Test {
                 rap,
                 policy,
                 createTime,
+                true,
                 true);
 
         EXPECT_CALL(*storage_, StorageLogicalPool(_))
@@ -99,9 +113,11 @@ class TestTopologyMetric : public ::testing::Test {
 
     void PrepareAddPhysicalPool(PoolIdType id = 0x11,
                  const std::string &name = "testPhysicalPool",
+                 PoolsetIdType pid = 0x61,
                  const std::string &desc = "descPhysicalPool") {
         PhysicalPool pool(id,
                 name,
+                pid,
                 desc);
         EXPECT_CALL(*storage_, StoragePhysicalPool(_))
             .WillOnce(Return(true));
@@ -192,10 +208,12 @@ class TestTopologyMetric : public ::testing::Test {
 };
 
 TEST_F(TestTopologyMetric,  TestUpdateTopologyMetricsOneLogicalPool) {
+    PoolsetIdType poolsetId = 0x61;
     PoolIdType logicalPoolId = 0x01;
     PoolIdType physicalPoolId = 0x11;
     CopySetIdType copysetId = 0x51;
 
+    PrepareAddPoolset(poolsetId);
     PrepareAddPhysicalPool(physicalPoolId);
     PrepareAddZone(0x21, "zone1", physicalPoolId);
     PrepareAddZone(0x22, "zone2", physicalPoolId);
@@ -306,6 +324,7 @@ TEST_F(TestTopologyMetric,  TestUpdateTopologyMetricsOneLogicalPool) {
         gChunkServerMetrics[0x43]->chunkSizeTotalBytes.get_value());
 
     ASSERT_EQ(1, gLogicalPoolMetrics.size());
+    ASSERT_EQ(3, gLogicalPoolMetrics[logicalPoolId]->serverNum.get_value()); //NOLINT
     ASSERT_EQ(3, gLogicalPoolMetrics[logicalPoolId]->chunkServerNum.get_value()); //NOLINT
     ASSERT_EQ(1, gLogicalPoolMetrics[logicalPoolId]->copysetNum.get_value()); //NOLINT
     ASSERT_EQ(2, gLogicalPoolMetrics[logicalPoolId]->scatterWidthAvg.get_value()); //NOLINT
@@ -338,9 +357,23 @@ TEST_F(TestTopologyMetric,  TestUpdateTopologyMetricsOneLogicalPool) {
         gLogicalPoolMetrics[logicalPoolId]->chunkSizeTrashedBytes.get_value());
     ASSERT_EQ(1024 * 9,
         gLogicalPoolMetrics[logicalPoolId]->chunkSizeTotalBytes.get_value());
+
+    ASSERT_EQ(3, gLogicalPoolMetrics[logicalPoolId]->readIOPS.get_value());
+    ASSERT_EQ(3, gLogicalPoolMetrics[logicalPoolId]->writeIOPS.get_value());
+    ASSERT_EQ(3, gLogicalPoolMetrics[logicalPoolId]->readRate.get_value());
+    ASSERT_EQ(3, gLogicalPoolMetrics[logicalPoolId]->writeRate.get_value());
+    ASSERT_EQ(3, gClusterMetrics->readIOPS.get_value());
+    ASSERT_EQ(3, gClusterMetrics->writeIOPS.get_value());
+    ASSERT_EQ(3, gClusterMetrics->readRate.get_value());
+    ASSERT_EQ(3, gClusterMetrics->writeRate.get_value());
+    ASSERT_EQ(1, gClusterMetrics->logicalPoolNum.get_value());
+    ASSERT_EQ(3, gClusterMetrics->serverNum.get_value());
+    ASSERT_EQ(3, gClusterMetrics->chunkServerNum.get_value());
+    ASSERT_EQ(1, gClusterMetrics->copysetNum.get_value());
 }
 
 TEST_F(TestTopologyMetric,  TestUpdateTopologyMetricsCleanRetired) {
+    PrepareAddPoolset();
     PoolIdType logicalPoolId = 0x01;
     PoolIdType physicalPoolId = 0x11;
     CopySetIdType copysetId = 0x51;
@@ -401,7 +434,6 @@ TEST_F(TestTopologyMetric,  TestUpdateTopologyMetricsCleanRetired) {
     ASSERT_EQ(3, gChunkServerMetrics.size());
     ASSERT_EQ(1, gLogicalPoolMetrics.size());
 }
-
 
 }  // namespace topology
 }  // namespace mds

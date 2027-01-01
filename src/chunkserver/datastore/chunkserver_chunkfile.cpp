@@ -26,6 +26,7 @@
 #include "src/chunkserver/datastore/chunkserver_datastore.h"
 #include "src/chunkserver/datastore/chunkserver_chunkfile.h"
 #include "src/common/crc32.h"
+#include "src/common/curve_define.h"
 
 namespace curve {
 namespace chunkserver {
@@ -118,30 +119,36 @@ CSErrorCode ChunkFileMetaPage::decode(const char* buf) {
 
     // TODO(yyk) check version compatibility, currrent simple error handing,
     // need detailed implementation later
-    if (version != FORMAT_VERSION) {
+    if (!(version == FORMAT_VERSION || version == FORMAT_VERSION_V2)) {
         LOG(ERROR) << "File format version incompatible."
-                    << "file version: "
-                    << static_cast<uint32_t>(version)
-                    << ", format version: "
-                    << static_cast<uint32_t>(FORMAT_VERSION);
+                   << "file version: " << version
+                   << ", valid version: [" << FORMAT_VERSION
+                   << ", " << FORMAT_VERSION_V2 << "]";
         return CSErrorCode::IncompatibleError;
     }
     return CSErrorCode::Success;
 }
 
+uint64_t CSChunkFile::syncChunkLimits_ = 2 * 1024 * 1024;
+uint64_t CSChunkFile::syncThreshold_ = 64 * 1024;
+
 CSChunkFile::CSChunkFile(std::shared_ptr<LocalFileSystem> lfs,
                          std::shared_ptr<FilePool> chunkFilePool,
                          const ChunkOptions& options)
-    : fd_(-1),
+    : cvar_(nullptr),
+      chunkrate_(nullptr),
+      fd_(-1),
       size_(options.chunkSize),
-      pageSize_(options.pageSize),
+      blockSize_(options.blockSize),
+      metaPageSize_(options.metaPageSize),
       chunkId_(options.id),
       baseDir_(options.baseDir),
       isCloneChunk_(false),
       snapshot_(nullptr),
       chunkFilePool_(chunkFilePool),
       lfs_(lfs),
-      metric_(options.metric) {
+      metric_(options.metric),
+      enableOdsyncWhenOpenChunkFile_(options.enableOdsyncWhenOpenChunkFile) {
     CHECK(!baseDir_.empty()) << "Create chunk file failed";
     CHECK(lfs_ != nullptr) << "Create chunk file failed";
     metaPage_.sn = options.sn;
@@ -150,7 +157,7 @@ CSChunkFile::CSChunkFile(std::shared_ptr<LocalFileSystem> lfs,
     // If location is not empty, it is CloneChunk,
     //     and Bitmap needs to be initialized
     if (!metaPage_.location.empty()) {
-        uint32_t bits = size_ / pageSize_;
+        uint32_t bits = size_ / blockSize_;
         metaPage_.bitmap = std::make_shared<Bitmap>(bits);
     }
     if (metric_ != nullptr) {
@@ -186,10 +193,12 @@ CSErrorCode CSChunkFile::Open(bool createFile) {
     if (createFile
         && !lfs_->FileExists(chunkFilePath)
         && metaPage_.sn > 0) {
-        char buf[pageSize_];  // NOLINT
-        memset(buf, 0, sizeof(buf));
-        metaPage_.encode(buf);
-        int rc = chunkFilePool_->GetFile(chunkFilePath, buf);
+        std::unique_ptr<char[]> buf(new char[metaPageSize_]);
+        memset(buf.get(), 0, metaPageSize_);
+        metaPage_.version = FORMAT_VERSION_V2;
+        metaPage_.encode(buf.get());
+
+        int rc = chunkFilePool_->GetFile(chunkFilePath, buf.get(), true);
         // When creating files concurrently, the previous thread may have been
         // created successfully, then -EEXIST will be returned here. At this
         // point, you can continue to open the generated file
@@ -201,7 +210,12 @@ CSErrorCode CSChunkFile::Open(bool createFile) {
             return CSErrorCode::InternalError;
         }
     }
-    int rc = lfs_->Open(chunkFilePath, O_RDWR|O_NOATIME|O_DSYNC);
+    int rc = -1;
+    if (enableOdsyncWhenOpenChunkFile_) {
+        rc = lfs_->Open(chunkFilePath, O_RDWR|O_NOATIME|O_DSYNC);
+    } else {
+        rc = lfs_->Open(chunkFilePath, O_RDWR|O_NOATIME);
+    }
     if (rc < 0) {
         LOG(ERROR) << "Error occured when opening file."
                    << " filepath = " << chunkFilePath;
@@ -250,7 +264,8 @@ CSErrorCode CSChunkFile::LoadSnapshot(SequenceNum sn) {
     options.sn = sn;
     options.baseDir = baseDir_;
     options.chunkSize = size_;
-    options.pageSize = pageSize_;
+    options.blockSize = blockSize_;
+    options.metaPageSize = metaPageSize_;
     options.metric = metric_;
     snapshot_ = new(std::nothrow) CSSnapshot(lfs_,
                                             chunkFilePool_,
@@ -274,14 +289,16 @@ CSErrorCode CSChunkFile::Write(SequenceNum sn,
                                off_t offset,
                                size_t length,
                                uint32_t* cost) {
+    (void)cost;
     WriteLockGuard writeGuard(rwLock_);
     if (!CheckOffsetAndLength(offset, length)) {
         LOG(ERROR) << "Write chunk failed, invalid offset or length."
                    << "ChunkID: " << chunkId_
                    << ", offset: " << offset
                    << ", length: " << length
-                   << ", page size: " << pageSize_
-                   << ", chunk size: " << size_;
+                   << ", page size: " << metaPageSize_
+                   << ", chunk size: " << size_
+                   << ", block size: " << blockSize_;
         return CSErrorCode::InvalidArgError;
     }
     // Curve will ensure that all previous requests arrive or time out
@@ -324,7 +341,8 @@ CSErrorCode CSChunkFile::Write(SequenceNum sn,
         options.sn = metaPage_.sn;
         options.baseDir = baseDir_;
         options.chunkSize = size_;
-        options.pageSize = pageSize_;
+        options.blockSize = blockSize_;
+        options.metaPageSize = metaPageSize_;
         options.metric = metric_;
         snapshot_ = new(std::nothrow) CSSnapshot(lfs_,
                                                  chunkFilePool_,
@@ -340,6 +358,10 @@ CSErrorCode CSChunkFile::Write(SequenceNum sn,
                        << ",chunk sn: " << metaPage_.sn;
             return errorCode;
         }
+        DLOG(INFO) << "Create snapshotChunk success, "
+                   << "ChunkID: " << chunkId_
+                   << ",request sn: " << sn
+                   << ",chunk sn: " << metaPage_.sn;
     }
     // If the requested sequence number is greater than the current chunk
     // sequence number, the metapage needs to be updated
@@ -358,6 +380,11 @@ CSErrorCode CSChunkFile::Write(SequenceNum sn,
     }
     // If it is cow, copy the data to the snapshot file first
     if (needCow(sn)) {
+        DLOG_EVERY_SECOND(INFO) << "COW On offset = " << offset
+                                << ", length = " << length
+                                << ", ChunkID: " << chunkId_
+                                << ",request sn: " << sn
+                                << ",chunk sn: " << metaPage_.sn;
         CSErrorCode errorCode = copy2Snapshot(offset, length);
         if (errorCode != CSErrorCode::Success) {
             LOG(ERROR) << "Copy data to snapshot failed."
@@ -384,6 +411,29 @@ CSErrorCode CSChunkFile::Write(SequenceNum sn,
                    << ",chunk sn: " << metaPage_.sn;
         return errorCode;
     }
+
+    if (chunkrate_.get() && cvar_.get()) {
+        *chunkrate_ += length;
+        uint64_t res = *chunkrate_;
+        // if single write size > syncThreshold, for cache friend to
+        // delay to sync.
+        auto actualSyncChunkLimits = MayUpdateWriteLimits(res);
+        if (*chunkrate_ >= actualSyncChunkLimits &&
+                chunkrate_->compare_exchange_weak(res, 0)) {
+            cvar_->notify_one();
+        }
+    }
+    return CSErrorCode::Success;
+}
+
+CSErrorCode CSChunkFile::Sync() {
+    WriteLockGuard writeGuard(rwLock_);
+    int rc = SyncData();
+    if (rc < 0) {
+        LOG(ERROR) << "Sync data failed, "
+                   << "ChunkID:" << chunkId_;
+        return CSErrorCode::InternalError;
+    }
     return CSErrorCode::Success;
 }
 
@@ -394,8 +444,9 @@ CSErrorCode CSChunkFile::Paste(const char * buf, off_t offset, size_t length) {
                    << "ChunkID: " << chunkId_
                    << ", offset: " << offset
                    << ", length: " << length
-                   << ", page size: " << pageSize_
-                   << ", chunk size: " << size_;
+                   << ", page size: " << metaPageSize_
+                   << ", chunk size: " << size_
+                   << ", block size: " << blockSize_;
         return CSErrorCode::InvalidArgError;
     }
     // If it is not a clone chunk, return success directly
@@ -403,11 +454,11 @@ CSErrorCode CSChunkFile::Paste(const char * buf, off_t offset, size_t length) {
         return CSErrorCode::Success;
     }
 
-    // The request above must be pagesize aligned
-    // the starting page index number of the paste area
-    uint32_t beginIndex = offset / pageSize_;
-    // the last page index number of the paste area
-    uint32_t endIndex = (offset + length - 1) / pageSize_;
+    // The request above must be blocksize aligned
+    // the starting block index number of the paste area
+    uint32_t beginIndex = offset / blockSize_;
+    // the last block index number of the paste area
+    uint32_t endIndex = (offset + length - 1) / blockSize_;
     // Get the unwritten range of the current file
     std::vector<BitRange> uncopiedRange;
     metaPage_.bitmap->Divide(beginIndex,
@@ -419,8 +470,8 @@ CSErrorCode CSChunkFile::Paste(const char * buf, off_t offset, size_t length) {
     off_t pasteOff;
     size_t pasteSize;
     for (auto& range : uncopiedRange) {
-        pasteOff = range.beginIndex * pageSize_;
-        pasteSize = (range.endIndex - range.beginIndex + 1) * pageSize_;
+        pasteOff = range.beginIndex * blockSize_;
+        pasteSize = (range.endIndex - range.beginIndex + 1) * blockSize_;
         int rc = writeData(buf + (pasteOff - offset), pasteOff, pasteSize);
         if (rc < 0) {
             LOG(ERROR) << "Paste data to chunk failed."
@@ -450,19 +501,20 @@ CSErrorCode CSChunkFile::Read(char * buf, off_t offset, size_t length) {
                    << "ChunkID: " << chunkId_
                    << ", offset: " << offset
                    << ", length: " << length
-                   << ", page size: " << pageSize_
-                   << ", chunk size: " << size_;
+                   << ", page size: " << metaPageSize_
+                   << ", chunk size: " << size_
+                   << ", block size: " << blockSize_;
         return CSErrorCode::InvalidArgError;
     }
 
     // If it is clonechunk, ensure that the read area has been written,
     // otherwise an error is returned
     if (isCloneChunk_) {
-        // The request above must be pagesize aligned
-        // the starting page index number of the paste area
-        uint32_t beginIndex = offset / pageSize_;
-        // the last page index number of the paste area
-        uint32_t endIndex = (offset + length - 1) / pageSize_;
+        // The request above must be blocksize aligned
+        // the starting block index number of the paste area
+        uint32_t beginIndex = offset / blockSize_;
+        // the last block index number of the paste area
+        uint32_t endIndex = (offset + length - 1) / blockSize_;
         if (metaPage_.bitmap->NextClearBit(beginIndex, endIndex)
             != Bitmap::NO_POS) {
             LOG(ERROR) << "Read chunk file failed, has page never written."
@@ -483,6 +535,18 @@ CSErrorCode CSChunkFile::Read(char * buf, off_t offset, size_t length) {
     return CSErrorCode::Success;
 }
 
+CSErrorCode CSChunkFile::ReadMetaPage(char * buf) {
+    ReadLockGuard readGuard(rwLock_);
+    int rc = readMetaPage(buf);
+    if (rc < 0) {
+        LOG(ERROR) << "Read chunk meta page failed."
+                   << "ChunkID: " << chunkId_
+                   << ",chunk sn: " << metaPage_.sn;
+        return CSErrorCode::InternalError;
+    }
+    return CSErrorCode::Success;
+}
+
 CSErrorCode CSChunkFile::ReadSpecifiedChunk(SequenceNum sn,
                                             char * buf,
                                             off_t offset,
@@ -493,8 +557,9 @@ CSErrorCode CSChunkFile::ReadSpecifiedChunk(SequenceNum sn,
                    << "ChunkID: " << chunkId_
                    << ", offset: " << offset
                    << ", length: " << length
-                   << ", page size: " << pageSize_
-                   << ", chunk size: " << size_;
+                   << ", page size: " << metaPageSize_
+                   << ", chunk size: " << size_
+                   << ", block size: " << blockSize_;
         return CSErrorCode::InvalidArgError;
     }
     // If the sequence equals the sequence of the current chunk,
@@ -516,23 +581,33 @@ CSErrorCode CSChunkFile::ReadSpecifiedChunk(SequenceNum sn,
     }
 
     // Get the copied areas and uncopied areas in the snapshot file
-    uint32_t pageBeginIndex = offset / pageSize_;
-    uint32_t pageEndIndex = (offset + length - 1) / pageSize_;
+    uint32_t blockBeginIndex = offset / blockSize_;
+    uint32_t blockEndIndex = (offset + length - 1) / blockSize_;
     std::vector<BitRange> copiedRange;
     std::vector<BitRange> uncopiedRange;
     std::shared_ptr<const Bitmap> snapBitmap = snapshot_->GetPageStatus();
-    snapBitmap->Divide(pageBeginIndex,
-                       pageEndIndex,
+    snapBitmap->Divide(blockBeginIndex,
+                       blockEndIndex,
                        &uncopiedRange,
                        &copiedRange);
+
+    DLOG(INFO) << "Divide into copiedRange ["
+               << common::BitRangeVecToString(copiedRange)
+               << "], uncopiedRange ["
+               << common::BitRangeVecToString(uncopiedRange)
+               << "], ChunkID: " << chunkId_
+               << ", offset: " << offset
+               << ", length: " << length
+               << ", chunk sn: " << metaPage_.sn
+               << ", request sn: " << sn;
 
     CSErrorCode errorCode = CSErrorCode::Success;
     off_t readOff;
     size_t readSize;
     // For uncopied extents, read chunk data
     for (auto& range : uncopiedRange) {
-        readOff = range.beginIndex * pageSize_;
-        readSize = (range.endIndex - range.beginIndex + 1) * pageSize_;
+        readOff = range.beginIndex * blockSize_;
+        readSize = (range.endIndex - range.beginIndex + 1) * blockSize_;
         int rc = readData(buf + (readOff - offset),
                           readOff,
                           readSize);
@@ -545,8 +620,8 @@ CSErrorCode CSChunkFile::ReadSpecifiedChunk(SequenceNum sn,
     }
     // For the copied range, read the snapshot data
     for (auto& range : copiedRange) {
-        readOff = range.beginIndex * pageSize_;
-        readSize = (range.endIndex - range.beginIndex + 1) * pageSize_;
+        readOff = range.beginIndex * blockSize_;
+        readSize = (range.endIndex - range.beginIndex + 1) * blockSize_;
         errorCode = snapshot_->Read(buf + (readOff - offset),
                                     readOff,
                                     readSize);
@@ -686,8 +761,9 @@ CSErrorCode CSChunkFile::DeleteSnapshotOrCorrectSn(SequenceNum correctedSn)  {
 void CSChunkFile::GetInfo(CSChunkInfo* info)  {
     ReadLockGuard readGuard(rwLock_);
     info->chunkId = chunkId_;
-    info->pageSize = pageSize_;
+    info->metaPageSize = metaPageSize_;
     info->chunkSize = size_;
+    info->blockSize = blockSize_;
     info->curSn = metaPage_.sn;
     info->correctedSn = metaPage_.correctedSn;
     info->snapSn = (snapshot_ == nullptr
@@ -808,10 +884,10 @@ bool CSChunkFile::needCow(SequenceNum sn) {
 }
 
 CSErrorCode CSChunkFile::updateMetaPage(ChunkFileMetaPage* metaPage) {
-    char buf[pageSize_];  // NOLINT
-    memset(buf, 0, sizeof(buf));
-    metaPage->encode(buf);
-    int rc = writeMetaPage(buf);
+    std::unique_ptr<char[]> buf(new char[metaPageSize_]);
+    memset(buf.get(), 0, metaPageSize_);
+    metaPage->encode(buf.get());
+    int rc = writeMetaPage(buf.get());
     if (rc < 0) {
         LOG(ERROR) << "Update metapage failed."
                    << "ChunkID: " << chunkId_
@@ -822,21 +898,21 @@ CSErrorCode CSChunkFile::updateMetaPage(ChunkFileMetaPage* metaPage) {
 }
 
 CSErrorCode CSChunkFile::loadMetaPage() {
-    char buf[pageSize_];  // NOLINT
-    memset(buf, 0, sizeof(buf));
-    int rc = readMetaPage(buf);
+    std::unique_ptr<char[]> buf(new char[metaPageSize_]);
+    memset(buf.get(), 0, metaPageSize_);
+    int rc = readMetaPage(buf.get());
     if (rc < 0) {
         LOG(ERROR) << "Error occured when reading metaPage_."
                    << " filepath = " << path();
         return CSErrorCode::InternalError;
     }
-    return metaPage_.decode(buf);
+    return metaPage_.decode(buf.get());
 }
 
 CSErrorCode CSChunkFile::copy2Snapshot(off_t offset, size_t length) {
     // Get the uncopied area in the snapshot file
-    uint32_t pageBeginIndex = offset / pageSize_;
-    uint32_t pageEndIndex = (offset + length - 1) / pageSize_;
+    uint32_t pageBeginIndex = offset / blockSize_;
+    uint32_t pageEndIndex = (offset + length - 1) / blockSize_;
     std::vector<BitRange> uncopiedRange;
     std::shared_ptr<const Bitmap> snapBitmap = snapshot_->GetPageStatus();
     snapBitmap->Divide(pageBeginIndex,
@@ -850,10 +926,9 @@ CSErrorCode CSChunkFile::copy2Snapshot(off_t offset, size_t length) {
     // Read the uncopied area from the chunk file
     // and write it to the snapshot file
     for (auto& range : uncopiedRange) {
-        copyOff = range.beginIndex * pageSize_;
-        copySize = (range.endIndex - range.beginIndex + 1) * pageSize_;
-        std::shared_ptr<char> buf(new char[copySize],
-                                  std::default_delete<char[]>());
+        copyOff = range.beginIndex * blockSize_;
+        copySize = (range.endIndex - range.beginIndex + 1) * blockSize_;
+        std::unique_ptr<char[]> buf(new char[copySize]);
         int rc = readData(buf.get(),
                           copyOff,
                           copySize);

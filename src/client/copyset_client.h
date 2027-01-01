@@ -52,12 +52,13 @@ class RequestScheduler;
  */
 class CopysetClient {
  public:
-    CopysetClient() :
-        sessionNotValid_(false),
-        metaCache_(nullptr),
-        senderManager_(nullptr),
-        scheduler_(nullptr),
-        exitFlag_(false) {}
+    CopysetClient()
+        : metaCache_(nullptr),
+          senderManager_(nullptr),
+          sessionNotValid_(false),
+          scheduler_(nullptr),
+          fileMetric_(nullptr),
+          exitFlag_(false) {}
 
     CopysetClient(const CopysetClient&) = delete;
     CopysetClient& operator=(const CopysetClient&) = delete;
@@ -84,7 +85,6 @@ class CopysetClient {
      * @param sn:文件版本号
      * @param offset:读的偏移
      * @param length:读的长度
-     * @param appliedindex:需要读到>=appliedIndex的数据
      * @param souceInfo chunk克隆源信息
      * @param done:上一层异步回调的closure
      */
@@ -92,13 +92,14 @@ class CopysetClient {
                   uint64_t sn,
                   off_t offset,
                   size_t length,
-                  uint64_t appliedindex,
                   const RequestSourceInfo& sourceInfo,
                   google::protobuf::Closure *done);
 
     /**
     * 写Chunk
     * @param idinfo为chunk相关的id信息
+    * @param fileId: file id
+    * @param epoch: file epoch
     * @param sn:文件版本号
     * @param writeData:要写入的数据
      *@param offset:写的偏移
@@ -107,12 +108,14 @@ class CopysetClient {
     * @param done:上一层异步回调的closure
     */
     int WriteChunk(const ChunkIDInfo& idinfo,
-                  uint64_t sn,
-                  const butil::IOBuf& writeData,
-                  off_t offset,
-                  size_t length,
-                  const RequestSourceInfo& sourceInfo,
-                  Closure *done);
+                   uint64_t fileId,
+                   uint64_t epoch,
+                   uint64_t sn,
+                   const butil::IOBuf& writeData,
+                   off_t offset,
+                   size_t length,
+                   const RequestSourceInfo& sourceInfo,
+                   Closure *done);
 
     /**
      * 读Chunk快照文件

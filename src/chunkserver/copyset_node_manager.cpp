@@ -30,6 +30,9 @@
 #include <string>
 #include <utility>
 
+#include "src/chunkserver/config_info.h"
+#include "src/chunkserver/copyset_node.h"
+#include "src/common/concurrent/task_thread_pool.h"
 #include "src/common/string_util.h"
 #include "src/common/timeutility.h"
 #include "src/chunkserver/chunk_service.h"
@@ -37,7 +40,7 @@
 #include "src/chunkserver/copyset_service.h"
 #include "src/chunkserver/braft_cli_service.h"
 #include "src/chunkserver/braft_cli_service2.h"
-#include "src/chunkserver/uri_paser.h"
+#include "src/common/uri_parser.h"
 #include "src/chunkserver/raftsnapshot/curve_file_service.h"
 
 
@@ -50,6 +53,9 @@ std::once_flag addServiceFlag;
 
 int CopysetNodeManager::Init(const CopysetNodeOptions &copysetNodeOptions) {
     copysetNodeOptions_ = copysetNodeOptions;
+    CopysetNode::syncTriggerSeconds_ = copysetNodeOptions.syncTriggerSeconds;
+    CopysetNode::copysetSyncPool_ =
+        std::make_shared<common::TaskThreadPool<>>();
     if (copysetNodeOptions_.loadConcurrency > 0) {
         copysetLoader_ = std::make_shared<TaskThreadPool<>>();
     } else {
@@ -62,7 +68,8 @@ int CopysetNodeManager::Run() {
     if (running_.exchange(true, std::memory_order_acq_rel)) {
         return 0;
     }
-
+    CopysetNode::copysetSyncPool_->Start(copysetNodeOptions_.syncConcurrency);
+    assert(copysetNodeOptions_.syncConcurrency > 0);
     int ret = 0;
     // 启动线程池
     if (copysetLoader_ != nullptr) {
@@ -89,7 +96,7 @@ int CopysetNodeManager::Fini() {
         return 0;
     }
     loadFinished_.exchange(false, std::memory_order_acq_rel);
-
+    CopysetNode::copysetSyncPool_->Stop();
     if (copysetLoader_ != nullptr) {
         copysetLoader_->Stop();
         copysetLoader_ = nullptr;
@@ -109,8 +116,8 @@ int CopysetNodeManager::Fini() {
 }
 
 int CopysetNodeManager::ReloadCopysets() {
-    std::string datadir =
-        UriParser::GetPathFromUri(copysetNodeOptions_.chunkDataUri);
+    std::string datadir = curve::common::UriParser::GetPathFromUri(
+        copysetNodeOptions_.chunkDataUri);
     if (!copysetNodeOptions_.localFileSystem->DirExists(datadir)) {
         LOG(INFO) << datadir << " not exist. copysets was never created";
         return 0;
@@ -317,7 +324,6 @@ bool CopysetNodeManager::CreateCopysetNode(const LogicPoolID &logicPoolId,
                        << " run failed";
             return false;
         }
-
         copysetNodeMap_.insert(std::pair<GroupId, std::shared_ptr<CopysetNode>>(
             groupId,
             copysetNode));
@@ -360,7 +366,6 @@ std::shared_ptr<CopysetNode> CopysetNodeManager::CreateCopysetNodeUnlocked(
                    << " run failed";
         return nullptr;
     }
-
     return copysetNode;
 }
 
@@ -374,6 +379,7 @@ int CopysetNodeManager::AddService(brpc::Server *server,
     ChunkServiceOptions chunkServiceOptions;
     chunkServiceOptions.copysetNodeManager = copysetNodeManager;
     chunkServiceOptions.inflightThrottle = inflightThrottle;
+    chunkServiceOptions.cloneManager = nullptr;
 
     do {
         if (nullptr == server) {
@@ -406,7 +412,9 @@ int CopysetNodeManager::AddService(brpc::Server *server,
         ret = server->AddService(new CopysetServiceImpl(copysetNodeManager),
                                  brpc::SERVER_OWNS_SERVICE);
         CHECK(0 == ret) << "Fail to add CopysetService";
-        ret = server->AddService(new ChunkServiceImpl(chunkServiceOptions),
+        auto epochMap = std::make_shared<EpochMap>();
+        ret = server->AddService(new ChunkServiceImpl(
+                                    chunkServiceOptions, epochMap),
                                  brpc::SERVER_OWNS_SERVICE);
         CHECK(0 == ret) << "Fail to add ChunkService";
     } while (false);
@@ -473,16 +481,42 @@ bool CopysetNodeManager::PurgeCopysetNodeData(const LogicPoolID &logicPoolId,
                            << ToGroupIdString(logicPoolId, copysetId)
                            << " persistently.";
                 ret = false;
+            } else {
+                LOG(INFO) << "Move copyset"
+                          << ToGroupIdString(logicPoolId, copysetId)
+                          << "to trash success.";
+                copysetNodeMap_.erase(it);
+                ret = true;
             }
-            LOG(INFO) << "Move copyset"
-                      << ToGroupIdString(logicPoolId, copysetId)
-                      << "to trash success.";
-            copysetNodeMap_.erase(it);
-            ret = true;
         }
     }
 
     return ret;
+}
+
+bool CopysetNodeManager::DeleteBrokenCopyset(const LogicPoolID& poolId,
+                                             const CopysetID& copysetId) {
+    auto groupId = ToGroupId(poolId, copysetId);
+    // if copyset node exist in the manager means its data is complete
+    if (copysetNodeMap_.find(groupId) != copysetNodeMap_.end()) {
+        return false;
+    }
+
+    std::string copysetsDir;
+    auto trash = copysetNodeOptions_.trash;
+    auto chunkDataUri = copysetNodeOptions_.chunkDataUri;
+    auto protocol =
+        curve::common::UriParser::ParseUri(chunkDataUri, &copysetsDir);
+    if (protocol.empty()) {
+        LOG(ERROR) << "Not support chunk data uri's protocol: " << chunkDataUri;
+        return false;
+    } else if (0 != trash->RecycleCopySet(copysetsDir + "/" + groupId)) {
+        LOG(ERROR) << "Failed to recycle broken copyset "
+                   << ToGroupIdString(poolId, copysetId);
+        return false;
+    }
+
+    return true;
 }
 
 bool CopysetNodeManager::IsExist(const LogicPoolID &logicPoolId,

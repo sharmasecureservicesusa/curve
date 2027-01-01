@@ -400,8 +400,12 @@ def diff_vol_consistency(vol_uuid,clone_uuid):
     context2 = get_vol_md5(clone_uuid)
     if context1 != context2:
         logger2.error("check md5 consistency fail ,vol is %s,clone vol is %s"%(vol_uuid,clone_uuid))
-    if config.snapshot_thrash.check_md5 == True:
+#    if config.snapshot_thrash.check_md5 == True:
+#   have added clean chunk feature 
         assert context1 == context2,"vol and clone vol not same"
+    else:
+        logger2.info("md5 is consistent")
+        return True
 
 def init_nbd_vol(check_md5=True,lazy="True"):
     ssh = shell_operator.create_ssh_connect(config.client_list[0], 1046, config.abnormal_user)

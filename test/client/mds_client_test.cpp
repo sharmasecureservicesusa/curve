@@ -30,6 +30,8 @@
 #include <string>
 
 #include "test/client/mock/mock_namespace_service.h"
+#include "test/client/mock/mock_topology_service.h"
+#include "src/client/lease_executor.h"
 
 namespace curve {
 namespace client {
@@ -42,17 +44,23 @@ using ::testing::SetArgPointee;
 
 constexpr uint64_t kGiB = 1024ull * 1024 * 1024;
 
-template <typename RpcRequestType, typename RpcResponseType,
-          bool RpcFailed = false>
-void FakeRpcService(google::protobuf::RpcController* cntl_base,
-                    const RpcRequestType* request, RpcResponseType* response,
-                    google::protobuf::Closure* done) {
-    if (RpcFailed) {
-        brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
-        cntl->SetFailed(112, "Not connected to");
+namespace {
+template <bool FAIL>
+struct FakeRpcService {
+    template <typename Request, typename Response>
+    void operator()(google::protobuf::RpcController* cntl_base,
+                    const Request* /*request*/,
+                    Response* /*response*/,
+                    google::protobuf::Closure* done) const {
+        if (FAIL) {
+            brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+            cntl->SetFailed(112, "Not connected to");
+        }
+
+        done->Run();
     }
-    done->Run();
-}
+};
+}  // namespace
 
 class MDSClientTest : public testing::Test {
  protected:
@@ -62,16 +70,18 @@ class MDSClientTest : public testing::Test {
 
         ASSERT_EQ(0, server_.AddService(&mockNameService_,
                                         brpc::SERVER_DOESNT_OWN_SERVICE));
+        ASSERT_EQ(0, server_.AddService(&mockTopoService_,
+                                        brpc::SERVER_DOESNT_OWN_SERVICE));
 
         // only start mds on mdsAddr1
         ASSERT_EQ(0, server_.Start(mdsAddr1.c_str(), nullptr));
 
-        option_.mdsAddrs = {mdsAddr2, mdsAddr1};
-        option_.mdsRPCTimeoutMs = 500;            // 500ms
-        option_.mdsMaxRPCTimeoutMS = 2000;        // 2s
-        option_.mdsRPCRetryIntervalUS = 1000000;  // 100ms
+        option_.rpcRetryOpt.addrs = {mdsAddr2, mdsAddr1};
+        option_.rpcRetryOpt.rpcTimeoutMs = 500;            // 500ms
+        option_.rpcRetryOpt.maxRPCTimeoutMS = 2000;        // 2s
+        option_.rpcRetryOpt.rpcRetryIntervalUS = 1000000;  // 100ms
         option_.mdsMaxRetryMS = 8000;             // 8s
-        option_.mdsMaxFailedTimesBeforeChangeMDS = 2;
+        option_.rpcRetryOpt.maxFailedTimesBeforeChangeAddr = 2;
 
         ASSERT_EQ(LIBCURVE_ERROR::OK, mdsClient_.Initialize(option_));
     }
@@ -86,6 +96,7 @@ class MDSClientTest : public testing::Test {
  protected:
     brpc::Server server_;
     curve::mds::MockNameService mockNameService_;
+    curve::client::MockTopologyService mockTopoService_;
     MDSClient mdsClient_;
     MetaServerOption option_;
 };
@@ -102,7 +113,7 @@ TEST_F(MDSClientTest, TestRenameFile) {
         EXPECT_CALL(mockNameService_, RenameFile(_, _, _, _))
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
-                Invoke(FakeRpcService<RenameFileRequest, RenameFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         auto startMs = TimeUtility::GetTimeofDayMs();
         ASSERT_EQ(LIBCURVE_ERROR::NOT_SUPPORT,
@@ -119,7 +130,7 @@ TEST_F(MDSClientTest, TestRenameFile) {
         EXPECT_CALL(mockNameService_, RenameFile(_, _, _, _))
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
-                Invoke(FakeRpcService<RenameFileRequest, RenameFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::FILE_OCCUPIED,
                   mdsClient_.RenameFile(userInfo, srcName, destName));
@@ -136,10 +147,10 @@ TEST_F(MDSClientTest, TestRenameFile) {
         EXPECT_CALL(mockNameService_, RenameFile(_, _, _, _))
             .WillOnce(DoAll(
                 SetArgPointee<2>(responseNotSupport),
-                Invoke(FakeRpcService<RenameFileRequest, RenameFileResponse>)))
+                Invoke(FakeRpcService<false>{})))
             .WillOnce(DoAll(
                 SetArgPointee<2>(responseOK),
-                Invoke(FakeRpcService<RenameFileRequest, RenameFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::OK,
                   mdsClient_.RenameFile(userInfo, srcName, destName));
@@ -157,7 +168,7 @@ TEST_F(MDSClientTest, TestDeleteFile) {
         EXPECT_CALL(mockNameService_, DeleteFile(_, _, _, _))
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
-                Invoke(FakeRpcService<DeleteFileRequest, DeleteFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         auto startMs = TimeUtility::GetTimeofDayMs();
         ASSERT_EQ(LIBCURVE_ERROR::NOT_SUPPORT,
@@ -174,7 +185,7 @@ TEST_F(MDSClientTest, TestDeleteFile) {
         EXPECT_CALL(mockNameService_, DeleteFile(_, _, _, _))
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
-                Invoke(FakeRpcService<DeleteFileRequest, DeleteFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::FILE_OCCUPIED,
                   mdsClient_.DeleteFile(fileName, userInfo));
@@ -191,10 +202,10 @@ TEST_F(MDSClientTest, TestDeleteFile) {
         EXPECT_CALL(mockNameService_, DeleteFile(_, _, _, _))
             .WillOnce(DoAll(
                 SetArgPointee<2>(responseNotSupport),
-                Invoke(FakeRpcService<DeleteFileRequest, DeleteFileResponse>)))
+                Invoke(FakeRpcService<false>{})))
             .WillOnce(DoAll(
                 SetArgPointee<2>(responseOK),
-                Invoke(FakeRpcService<DeleteFileRequest, DeleteFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::OK,
                   mdsClient_.DeleteFile(fileName, userInfo));
@@ -214,7 +225,7 @@ TEST_F(MDSClientTest, TestChangeOwner) {
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
                 Invoke(
-                    FakeRpcService<ChangeOwnerRequest, ChangeOwnerResponse>)));
+                    FakeRpcService<false>{})));
 
         auto startMs = TimeUtility::GetTimeofDayMs();
         ASSERT_EQ(LIBCURVE_ERROR::NOT_SUPPORT,
@@ -232,7 +243,7 @@ TEST_F(MDSClientTest, TestChangeOwner) {
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
                 Invoke(
-                    FakeRpcService<ChangeOwnerRequest, ChangeOwnerResponse>)));
+                    FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::FILE_OCCUPIED,
                   mdsClient_.ChangeOwner(fileName, newUser, userInfo));
@@ -250,11 +261,11 @@ TEST_F(MDSClientTest, TestChangeOwner) {
             .WillOnce(DoAll(
                 SetArgPointee<2>(responseNotSupport),
                 Invoke(
-                    FakeRpcService<ChangeOwnerRequest, ChangeOwnerResponse>)))
+                    FakeRpcService<false>{})))
             .WillOnce(DoAll(
                 SetArgPointee<2>(responseOK),
                 Invoke(
-                    FakeRpcService<ChangeOwnerRequest, ChangeOwnerResponse>)));
+                    FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::OK,
                   mdsClient_.ChangeOwner(fileName, newUser, userInfo));
@@ -267,17 +278,19 @@ TEST_F(MDSClientTest, TestOpenFile) {
     userInfo.owner = "test";
 
     FInfo fileInfo;
+    FileEpoch_t fEpoch;
     LeaseSession session;
 
     // rpc always failed
     {
         EXPECT_CALL(mockNameService_, OpenFile(_, _, _, _))
             .WillRepeatedly(Invoke(
-                FakeRpcService<OpenFileRequest, OpenFileResponse, true>));
+                FakeRpcService<true>{}));
 
         auto startMs = TimeUtility::GetTimeofDayMs();
         ASSERT_EQ(LIBCURVE_ERROR::FAILED,
-                  mdsClient_.OpenFile(fileName, userInfo, &fileInfo, &session));
+                  mdsClient_.OpenFile(fileName, userInfo,
+                      &fileInfo, &fEpoch, &session));
         auto endMs = TimeUtility::GetTimeofDayMs();
         ASSERT_LE(option_.mdsMaxRetryMS, endMs - startMs);
     }
@@ -290,10 +303,11 @@ TEST_F(MDSClientTest, TestOpenFile) {
         EXPECT_CALL(mockNameService_, OpenFile(_, _, _, _))
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
-                Invoke(FakeRpcService<OpenFileRequest, OpenFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::FAILED,
-                  mdsClient_.OpenFile(fileName, userInfo, &fileInfo, &session));
+                  mdsClient_.OpenFile(fileName, userInfo,
+                      &fileInfo, &fEpoch, &session));
     }
 
     // open normal file success
@@ -313,10 +327,11 @@ TEST_F(MDSClientTest, TestOpenFile) {
         EXPECT_CALL(mockNameService_, OpenFile(_, _, _, _))
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
-                Invoke(FakeRpcService<OpenFileRequest, OpenFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::OK,
-                  mdsClient_.OpenFile(fileName, userInfo, &fileInfo, &session));
+                  mdsClient_.OpenFile(fileName, userInfo,
+                      &fileInfo, &fEpoch, &session));
     }
 
     // open a flattened clone file
@@ -340,10 +355,11 @@ TEST_F(MDSClientTest, TestOpenFile) {
         EXPECT_CALL(mockNameService_, OpenFile(_, _, _, _))
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
-                Invoke(FakeRpcService<OpenFileRequest, OpenFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::OK,
-                  mdsClient_.OpenFile(fileName, userInfo, &fileInfo, &session));
+                  mdsClient_.OpenFile(fileName, userInfo,
+                      &fileInfo, &fEpoch, &session));
     }
 
     // open clone file, but response doesn't contains clone source segment
@@ -368,10 +384,11 @@ TEST_F(MDSClientTest, TestOpenFile) {
         EXPECT_CALL(mockNameService_, OpenFile(_, _, _, _))
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
-                Invoke(FakeRpcService<OpenFileRequest, OpenFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::OK,
-                  mdsClient_.OpenFile(fileName, userInfo, &fileInfo, &session));
+                  mdsClient_.OpenFile(fileName, userInfo,
+                      &fileInfo, &fEpoch, &session));
     }
 
     // open clone file success
@@ -404,16 +421,406 @@ TEST_F(MDSClientTest, TestOpenFile) {
         EXPECT_CALL(mockNameService_, OpenFile(_, _, _, _))
             .WillRepeatedly(DoAll(
                 SetArgPointee<2>(response),
-                Invoke(FakeRpcService<OpenFileRequest, OpenFileResponse>)));
+                Invoke(FakeRpcService<false>{})));
 
         ASSERT_EQ(LIBCURVE_ERROR::OK,
-                  mdsClient_.OpenFile(fileName, userInfo, &fileInfo, &session));
+                  mdsClient_.OpenFile(fileName, userInfo,
+                      &fileInfo, &fEpoch, &session));
 
         ASSERT_EQ(fileInfo.sourceInfo.name, "/clone");
         ASSERT_EQ(fileInfo.sourceInfo.length, 10 * kGiB);
         ASSERT_EQ(fileInfo.sourceInfo.segmentSize, 1 * kGiB);
         ASSERT_EQ(fileInfo.sourceInfo.allocatedSegmentOffsets,
                   std::unordered_set<uint64_t>({0 * kGiB, 1 * kGiB, 9 * kGiB}));
+    }
+}
+
+TEST_F(MDSClientTest, TestIncreaseEpoch) {
+    const std::string fileName = "/TestOpenFile";
+    UserInfo userInfo;
+    userInfo.owner = "test";
+
+    FInfo fileInfo;
+    FileEpoch_t fEpoch;
+    std::list<CopysetPeerInfo<ChunkServerID>> csLocs;
+
+    // rpc always failed
+    {
+        EXPECT_CALL(mockNameService_, IncreaseFileEpoch(_, _, _, _))
+            .WillRepeatedly(Invoke(
+                FakeRpcService<true>{}));
+
+        ASSERT_EQ(LIBCURVE_ERROR::FAILED,
+                  mdsClient_.IncreaseEpoch(fileName, userInfo,
+                      &fileInfo, &fEpoch, &csLocs));
+    }
+    // rpc response failed
+    {
+        curve::mds::IncreaseFileEpochResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kFileNotExists);
+
+        EXPECT_CALL(mockNameService_, IncreaseFileEpoch(_, _, _, _))
+            .WillRepeatedly(DoAll(
+                SetArgPointee<2>(response),
+                Invoke(FakeRpcService<false>{})));
+
+
+        ASSERT_EQ(LIBCURVE_ERROR::NOTEXIST,
+                  mdsClient_.IncreaseEpoch(fileName, userInfo,
+                      &fileInfo, &fEpoch, &csLocs));
+    }
+    // response not have fileInfo
+    {
+        curve::mds::IncreaseFileEpochResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kOK);
+
+        EXPECT_CALL(mockNameService_, IncreaseFileEpoch(_, _, _, _))
+            .WillRepeatedly(DoAll(
+                SetArgPointee<2>(response),
+                Invoke(FakeRpcService<false>{})));
+
+
+        ASSERT_EQ(LIBCURVE_ERROR::FAILED,
+                  mdsClient_.IncreaseEpoch(fileName, userInfo,
+                      &fileInfo, &fEpoch, &csLocs));
+    }
+
+    // success 1, not have externalAddr
+    {
+        uint64_t fileId = 100;
+        uint64_t epoch = 10086;
+        curve::mds::IncreaseFileEpochResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kOK);
+        auto fiOut = new curve::mds::FileInfo();
+        fiOut->set_id(fileId);
+        fiOut->set_epoch(epoch);
+        response.set_allocated_fileinfo(fiOut);
+
+        for (int i = 0; i < 10; i++) {
+            curve::common::ChunkServerLocation *lc =
+                response.mutable_cslocs()->Add();
+            lc->set_chunkserverid(i);
+            lc->set_hostip("127.0.0.1");
+            lc->set_port(8200 + i);
+        }
+
+        EXPECT_CALL(mockNameService_, IncreaseFileEpoch(_, _, _, _))
+            .WillRepeatedly(DoAll(
+                SetArgPointee<2>(response),
+                Invoke(FakeRpcService<false>{})));
+
+        ASSERT_EQ(LIBCURVE_ERROR::OK,
+                  mdsClient_.IncreaseEpoch(fileName, userInfo,
+                      &fileInfo, &fEpoch, &csLocs));
+
+        ASSERT_EQ(fileId, fEpoch.fileId);
+        ASSERT_EQ(epoch, fEpoch.epoch);
+        ASSERT_EQ(10, csLocs.size());
+        int i = 0;
+        for (auto it = csLocs.begin(); it != csLocs.end(); it++) {
+            ASSERT_EQ(i, it->peerID);
+            ASSERT_STREQ("127.0.0.1",
+                butil::ip2str(it->internalAddr.addr_.ip).c_str());
+            ASSERT_EQ(8200 + i, it->internalAddr.addr_.port);
+            i++;
+        }
+    }
+
+    // success 2, have externalAddr
+    {
+        uint64_t fileId = 100;
+        uint64_t epoch = 10086;
+        curve::mds::IncreaseFileEpochResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kOK);
+        auto fiOut = new curve::mds::FileInfo();
+        fiOut->set_id(fileId);
+        fiOut->set_epoch(epoch);
+        response.set_allocated_fileinfo(fiOut);
+
+        for (int i = 0; i < 10; i++) {
+            curve::common::ChunkServerLocation *lc =
+                response.mutable_cslocs()->Add();
+            lc->set_chunkserverid(i);
+            lc->set_hostip("127.0.0.1");
+            lc->set_port(8200 + i);
+            lc->set_externalip("127.0.0.2");
+        }
+
+        EXPECT_CALL(mockNameService_, IncreaseFileEpoch(_, _, _, _))
+            .WillRepeatedly(DoAll(
+                SetArgPointee<2>(response),
+                Invoke(FakeRpcService<false>{})));
+
+        ASSERT_EQ(LIBCURVE_ERROR::OK,
+                  mdsClient_.IncreaseEpoch(fileName, userInfo,
+                      &fileInfo, &fEpoch, &csLocs));
+
+        ASSERT_EQ(fileId, fEpoch.fileId);
+        ASSERT_EQ(epoch, fEpoch.epoch);
+        ASSERT_EQ(10, csLocs.size());
+        int i = 0;
+        for (auto it = csLocs.begin(); it != csLocs.end(); it++) {
+            ASSERT_EQ(i, it->peerID);
+            ASSERT_STREQ("127.0.0.1",
+                butil::ip2str(it->internalAddr.addr_.ip).c_str());
+            ASSERT_STREQ("127.0.0.2",
+                butil::ip2str(it->externalAddr.addr_.ip).c_str());
+            ASSERT_EQ(8200 + i, it->internalAddr.addr_.port);
+            i++;
+        }
+    }
+}
+
+TEST_F(MDSClientTest, TestListPoolset) {
+    std::vector<std::string> out;
+    mds::topology::ListPoolsetResponse response;
+
+    // controller failed
+    {
+        EXPECT_CALL(mockTopoService_, ListPoolset(_, _, _, _))
+            .WillRepeatedly(Invoke(FakeRpcService<true>{}));
+
+        ASSERT_EQ(LIBCURVE_ERROR::FAILED, mdsClient_.ListPoolset(&out));
+    }
+
+    // request failed
+    {
+        response.set_statuscode(-1);
+        EXPECT_CALL(mockTopoService_, ListPoolset(_, _, _, _))
+            .WillOnce(DoAll(SetArgPointee<2>(response),
+                            Invoke(FakeRpcService<false>{})));
+
+        ASSERT_EQ(LIBCURVE_ERROR::FAILED, mdsClient_.ListPoolset(&out));
+    }
+
+    // request success
+    {
+        response.set_statuscode(0);
+        auto* poolset = response.add_poolsetinfos();
+        poolset->set_poolsetid(1);
+        poolset->set_poolsetname("default");
+        poolset->set_type("default");
+        poolset = response.add_poolsetinfos();
+        poolset->set_poolsetid(2);
+        poolset->set_poolsetname("system");
+        poolset->set_type("SSD");
+
+        EXPECT_CALL(mockTopoService_, ListPoolset(_, _, _, _))
+            .WillOnce(DoAll(SetArgPointee<2>(response),
+                            Invoke(FakeRpcService<false>{})));
+
+        out.clear();
+        ASSERT_EQ(LIBCURVE_ERROR::OK, mdsClient_.ListPoolset(&out));
+        ASSERT_EQ(2, out.size());
+        ASSERT_EQ("default", out[0]);
+        ASSERT_EQ("system", out[1]);
+    }
+}
+
+TEST_F(MDSClientTest, TestCreateFile) {
+    CreateFileContext ctx;
+
+    // rpc always failed
+    {
+        EXPECT_CALL(mockNameService_, CreateFile(_, _, _, _))
+            .WillRepeatedly(Invoke(FakeRpcService<true>{}));
+
+        auto startMs = TimeUtility::GetTimeofDayMs();
+        ASSERT_EQ(LIBCURVE_ERROR::FAILED, mdsClient_.CreateFile(ctx));
+        auto endMs = TimeUtility::GetTimeofDayMs();
+        ASSERT_LE(option_.mdsMaxRetryMS, endMs - startMs);
+    }
+
+    // rpc response failed
+    {
+        curve::mds::CreateFileResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kFileExists);
+
+        EXPECT_CALL(mockNameService_, CreateFile(_, _, _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(FakeRpcService<false>{})));
+
+        ASSERT_EQ(LIBCURVE_ERROR::EXISTS, mdsClient_.CreateFile(ctx));
+    }
+
+    // create normal file success
+    {
+        curve::mds::CreateFileResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kOK);
+
+        EXPECT_CALL(mockNameService_, CreateFile(_, _, _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(FakeRpcService<false>{})));
+
+        ASSERT_EQ(LIBCURVE_ERROR::OK, mdsClient_.CreateFile(ctx));
+    }
+}
+
+TEST_F(MDSClientTest, TestRefreshSession) {
+    UserInfo userInfo;
+    std::string fileName = "/TestRefreshSession";
+    std::string sessionId = "1";
+    struct LeaseRefreshResult result;
+    LeaseSession session;
+
+    // rpc always failed
+    {
+        EXPECT_CALL(mockNameService_, RefreshSession(_, _, _, _))
+            .WillRepeatedly(Invoke(FakeRpcService<true>{}));
+
+        auto startMs = TimeUtility::GetTimeofDayMs();
+        ASSERT_EQ(LIBCURVE_ERROR::FAILED,
+                  mdsClient_.RefreshSession(fileName, userInfo, sessionId,
+                                             &result, &session));
+        auto endMs = TimeUtility::GetTimeofDayMs();
+        ASSERT_LE(option_.mdsMaxRetryMS, endMs - startMs);
+    }
+
+    // refresh session success
+    {
+        curve::mds::ReFreshSessionResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kOK);
+        response.set_sessionid("1");
+        response.set_allocated_fileinfo(new curve::mds::FileInfo());
+        response.mutable_protosession()->set_sessionid("1");
+        response.mutable_protosession()->set_createtime(1);
+        response.mutable_protosession()->set_leasetime(1);
+        response.mutable_protosession()->set_sessionstatus(
+            curve::mds::SessionStatus::kSessionOK);
+        EXPECT_CALL(mockNameService_, RefreshSession(_, _, _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(FakeRpcService<false>{})));
+        ASSERT_EQ(LIBCURVE_ERROR::OK,
+                  mdsClient_.RefreshSession(fileName, userInfo, sessionId,
+                                             &result, &session));
+    }
+}
+
+TEST_F(MDSClientTest, TestCloseFile) {
+    UserInfo userInfo;
+    const std::string fileName = "/TestCloseFile";
+    const std::string sessionId = "1";
+
+    // rpc always failed
+    {
+        EXPECT_CALL(mockNameService_, CloseFile(_, _, _, _))
+            .WillRepeatedly(Invoke(FakeRpcService<true>{}));
+
+        auto startMs = TimeUtility::GetTimeofDayMs();
+        ASSERT_EQ(LIBCURVE_ERROR::FAILED,
+                  mdsClient_.CloseFile(fileName, userInfo, sessionId));
+        auto endMs = TimeUtility::GetTimeofDayMs();
+        ASSERT_LE(option_.mdsMaxRetryMS, endMs - startMs);
+    }
+
+    // rpc response failed
+    {
+        curve::mds::CloseFileResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kFileNotExists);
+
+        EXPECT_CALL(mockNameService_, CloseFile(_, _, _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(FakeRpcService<false>{})));
+
+        ASSERT_EQ(LIBCURVE_ERROR::NOTEXIST,
+                  mdsClient_.CloseFile(fileName, userInfo, sessionId));
+    }
+
+    // close normal file success
+    {
+        curve::mds::CloseFileResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kOK);
+
+        EXPECT_CALL(mockNameService_, CloseFile(_, _, _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(FakeRpcService<false>{})));
+
+        ASSERT_EQ(LIBCURVE_ERROR::OK,
+                  mdsClient_.CloseFile(fileName, userInfo, sessionId));
+    }
+}
+
+TEST_F(MDSClientTest, TestGetFileInfo) {
+    UserInfo userInfo;
+    const std::string fileName = "/TestFile";
+    FInfo_t finfo;
+    FileEpoch_t fEpoch;
+
+    // rpc always failed
+    {
+        EXPECT_CALL(mockNameService_, GetFileInfo(_, _, _, _))
+            .WillRepeatedly(Invoke(FakeRpcService<true>{}));
+
+        auto startMs = TimeUtility::GetTimeofDayMs();
+        ASSERT_EQ(LIBCURVE_ERROR::FAILED,
+                  mdsClient_.GetFileInfo(fileName, userInfo, &finfo, &fEpoch));
+        auto endMs = TimeUtility::GetTimeofDayMs();
+        ASSERT_LE(option_.mdsMaxRetryMS, endMs - startMs);
+    }
+
+    // rpc response failed
+    {
+        curve::mds::GetFileInfoResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kFileNotExists);
+
+        EXPECT_CALL(mockNameService_, GetFileInfo(_, _, _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(FakeRpcService<false>{})));
+
+        ASSERT_EQ(LIBCURVE_ERROR::NOTEXIST,
+                  mdsClient_.GetFileInfo(fileName, userInfo, &finfo, &fEpoch));
+    }
+
+    // get fileInfo success
+    {
+        curve::mds::GetFileInfoResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kOK);
+
+        EXPECT_CALL(mockNameService_, GetFileInfo(_, _, _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(FakeRpcService<false>{})));
+
+        ASSERT_EQ(LIBCURVE_ERROR::OK,
+                  mdsClient_.GetFileInfo(fileName, userInfo, &finfo, &fEpoch));
+    }
+}
+
+TEST_F(MDSClientTest, TestRecoverFile) {
+    std::string fileName = "/TestRecoverFile";
+    UserInfo userInfo;
+    uint64_t fileId = 1;
+
+    // rpc always failed
+    {
+        EXPECT_CALL(mockNameService_, RecoverFile(_, _, _, _))
+            .WillRepeatedly(Invoke(FakeRpcService<true>{}));
+
+        ASSERT_EQ(LIBCURVE_ERROR::FAILED,
+                  mdsClient_.RecoverFile(fileName, userInfo, fileId));
+    }
+
+    // rpc response failed
+    {
+        curve::mds::RecoverFileResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kFileNotExists);
+
+        EXPECT_CALL(mockNameService_, RecoverFile(_, _, _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(FakeRpcService<false>{})));
+        ASSERT_EQ(LIBCURVE_ERROR::NOTEXIST,
+                  mdsClient_.RecoverFile(fileName, userInfo, fileId));
+    }
+
+    // scucess
+    {
+        curve::mds::RecoverFileResponse response;
+        response.set_statuscode(curve::mds::StatusCode::kOK);
+
+        EXPECT_CALL(mockNameService_, RecoverFile(_, _, _, _))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(response),
+                                  Invoke(FakeRpcService<false>{})));
+        ASSERT_EQ(LIBCURVE_ERROR::OK,
+                  mdsClient_.RecoverFile(fileName, userInfo, fileId));
     }
 }
 

@@ -14,17 +14,20 @@
 #  limitations under the License.
 #
 
+load("//:copts.bzl", "CURVE_TEST_COPTS")
+
 # https://docs.bazel.build/versions/master/be/c-cpp.html#cc_binary
 cc_binary(
     name = "mds-test",
     srcs = glob(["*.cpp"]),
-    copts = [],
+    copts = CURVE_TEST_COPTS,
     defines = ["FIU_ENABLE"],
     visibility = ["//visibility:public"],
     deps = [
         "@com_google_googletest//:gtest",
         "@com_google_googletest//:gtest_main",
         "//src/mds/server:mds_for_test",
+        "//test/mds/mock:common_mock",
     ],
     linkopts = ["-lfiu"],
 )

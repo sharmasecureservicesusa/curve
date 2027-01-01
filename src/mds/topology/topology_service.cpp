@@ -127,6 +127,26 @@ void TopologyServiceImpl::GetChunkServer(
     }
 }
 
+void TopologyServiceImpl::GetChunkServerInCluster(
+    google::protobuf::RpcController* cntl_base,
+    const GetChunkServerInClusterRequest* request,
+    GetChunkServerInClusterResponse* response,
+    google::protobuf::Closure* done) {
+    brpc::ClosureGuard done_guard(done);
+
+    brpc::Controller* cntl =
+        static_cast<brpc::Controller*>(cntl_base);
+    topology_->GetChunkServerInCluster(request, response);
+
+    if (kTopoErrCodeSuccess != response->statuscode()) {
+        LOG(ERROR) << "Send response[log_id=" << cntl->log_id()
+                   << "] from " << cntl->local_side()
+                   << " to " << cntl->remote_side()
+                   << ". [GetChunkServerInClusterResponse] "
+                   << response->DebugString();
+    }
+}
+
 void TopologyServiceImpl::DeleteChunkServer(
     google::protobuf::RpcController* cntl_base,
     const DeleteChunkServerRequest* request,
@@ -556,6 +576,39 @@ void TopologyServiceImpl::GetPhysicalPool(
     }
 }
 
+void TopologyServiceImpl::ListPhysicalPoolsInPoolset(
+        google::protobuf::RpcController *cntl_base,
+        const ListPhysicalPoolsInPoolsetRequest *request,
+        ListPhysicalPoolResponse *response,
+        google::protobuf::Closure *done) {
+    brpc::ClosureGuard done_guard(done);
+
+    brpc::Controller* cntl =
+        static_cast<brpc::Controller*>(cntl_base);
+
+    LOG(INFO) << "Received request[log_id=" << cntl->log_id()
+              << "] from " << cntl->remote_side()
+              << " to " << cntl->local_side()
+              << ". [ListPhysicalPoolInPoolsetRequest] "
+              << request->DebugString();
+
+    topology_->ListPhysicalPoolsInPoolset(request, response);
+
+    if (kTopoErrCodeSuccess != response->statuscode()) {
+        LOG(ERROR) << "Send response[log_id=" << cntl->log_id()
+                   << "] from " << cntl->local_side()
+                   << " to " << cntl->remote_side()
+                   << ". [ListPhysicalPoolResponse] "
+                   << response->DebugString();
+    } else {
+        LOG(INFO) << "Send response[log_id=" << cntl->log_id()
+                  << "] from " << cntl->local_side()
+                  << " to " << cntl->remote_side()
+                  << ". [ListPhysicalPoolResponse] "
+                  << response->DebugString();
+    }
+}
+
 void TopologyServiceImpl::ListPhysicalPool(
     google::protobuf::RpcController* cntl_base,
     const ListPhysicalPoolRequest* request,
@@ -585,6 +638,115 @@ void TopologyServiceImpl::ListPhysicalPool(
                   << "] from " << cntl->local_side()
                   << " to " << cntl->remote_side()
                   << ". [ListPhysicalPoolResponse] "
+                  << response->DebugString();
+    }
+}
+
+void TopologyServiceImpl::CreatePoolset(
+        google::protobuf::RpcController* cntl_base,
+        const PoolsetRequest* request,
+        PoolsetResponse* response,
+        google::protobuf::Closure* done) {
+    brpc::ClosureGuard done_guard(done);
+
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+
+    LOG(INFO) << "Received request[log_id=" << cntl->log_id() << "] from "
+              << cntl->remote_side() << " to " << cntl->local_side()
+              << ". [CreatePoolset_PoolsetRequest] " << request->DebugString();
+
+    topology_->CreatePoolset(request, response);
+
+    if (kTopoErrCodeSuccess != response->statuscode()) {
+        LOG(ERROR) << "Send response[log_id=" << cntl->log_id() << "] from "
+                   << cntl->local_side() << " to " << cntl->remote_side()
+                   << ". [CreatePoolset_PoolsetResponse] "
+                   << response->DebugString();
+    } else {
+        LOG(INFO) << "Send response[log_id=" << cntl->log_id() << "] from "
+                  << cntl->local_side() << " to " << cntl->remote_side()
+                  << ". [CreatePoolset_PoolsetResponse] "
+                  << response->DebugString();
+    }
+}
+
+void TopologyServiceImpl::ListPoolset(
+        google::protobuf::RpcController* cntl_base,
+        const ListPoolsetRequest* request,
+        ListPoolsetResponse* response,
+        google::protobuf::Closure* done) {
+    brpc::ClosureGuard done_guard(done);
+
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+
+    LOG(INFO) << "Received request[log_id=" << cntl->log_id() << "] from "
+              << cntl->remote_side() << " to " << cntl->local_side()
+              << ". [ListPoolsetRequest] " << request->DebugString();
+
+    topology_->ListPoolset(request, response);
+
+    if (kTopoErrCodeSuccess != response->statuscode()) {
+        LOG(ERROR) << "Send response[log_id=" << cntl->log_id() << "] from "
+                   << cntl->local_side() << " to " << cntl->remote_side()
+                   << ". [ListPoolsetResponse] " << response->DebugString();
+    } else {
+        LOG(INFO) << "Send response[log_id=" << cntl->log_id() << "] from "
+                  << cntl->local_side() << " to " << cntl->remote_side()
+                  << ". [ListPoolsetResponse] " << response->DebugString();
+    }
+}
+
+void TopologyServiceImpl::GetPoolset(google::protobuf::RpcController* cntl_base,
+                                     const PoolsetRequest* request,
+                                     PoolsetResponse* response,
+                                     google::protobuf::Closure* done) {
+    brpc::ClosureGuard done_guard(done);
+
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+
+    LOG(INFO) << "Received request[log_id=" << cntl->log_id() << "] from "
+              << cntl->remote_side() << " to " << cntl->local_side()
+              << ". [GetPoolset_PoolsetRequest] " << request->DebugString();
+
+    topology_->GetPoolset(request, response);
+
+    if (kTopoErrCodeSuccess != response->statuscode()) {
+        LOG(ERROR) << "Send response[log_id=" << cntl->log_id() << "] from "
+                   << cntl->local_side() << " to " << cntl->remote_side()
+                   << ". [GetPoolset_PoolsetResponse] "
+                   << response->DebugString();
+    } else {
+        LOG(INFO) << "Send response[log_id=" << cntl->log_id() << "] from "
+                  << cntl->local_side() << " to " << cntl->remote_side()
+                  << ". [GetPoolset_PoolsetResponse] "
+                  << response->DebugString();
+    }
+}
+
+void TopologyServiceImpl::DeletePoolset(
+        google::protobuf::RpcController* cntl_base,
+        const PoolsetRequest* request,
+        PoolsetResponse* response,
+        google::protobuf::Closure* done) {
+    brpc::ClosureGuard done_guard(done);
+
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+
+    LOG(INFO) << "Received request[log_id=" << cntl->log_id() << "] from "
+              << cntl->remote_side() << " to " << cntl->local_side()
+              << ". [DeletePoolset_PoolsetRequest] " << request->DebugString();
+
+    topology_->DeletePoolset(request, response);
+
+    if (kTopoErrCodeSuccess != response->statuscode()) {
+        LOG(ERROR) << "Send response[log_id=" << cntl->log_id() << "] from "
+                   << cntl->local_side() << " to " << cntl->remote_side()
+                   << ". [DeletePoolset_PoolsetResponse] "
+                   << response->DebugString();
+    } else {
+        LOG(INFO) << "Send response[log_id=" << cntl->log_id() << "] from "
+                  << cntl->local_side() << " to " << cntl->remote_side()
+                  << ". [DeletePoolset_PoolsetlResponse] "
                   << response->DebugString();
     }
 }
@@ -754,6 +916,36 @@ void TopologyServiceImpl::SetLogicalPool(
     }
 }
 
+void TopologyServiceImpl::SetLogicalPoolScanState(
+    google::protobuf::RpcController* cntl_base,
+    const SetLogicalPoolScanStateRequest* request,
+    SetLogicalPoolScanStateResponse* response,
+    google::protobuf::Closure* done) {
+    brpc::ClosureGuard done_guard(done);
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+
+    auto localAddr = cntl->local_side();
+    auto remoteAddr = cntl->remote_side();
+    LOG(INFO)
+        << "Received request[log_id=" << cntl->log_id()
+        << "] from " << remoteAddr << " to " << localAddr
+        << ". [SetLogicalPoolScanStateRequest] " << request->DebugString();
+
+    topology_->SetLogicalPoolScanState(request, response);
+
+    std::ostringstream errMsg;
+    errMsg << "Send response[log_id=" << cntl->log_id()
+           << "] from " << localAddr << " to " << remoteAddr
+           << ". [SetLogicalPoolScanStateResponse] " << response->DebugString();
+
+    auto retCode = response->statuscode();
+    if (retCode == kTopoErrCodeSuccess) {
+        LOG(INFO) << errMsg.str();
+    } else {
+        LOG(ERROR) << errMsg.str();
+    }
+}
+
 void TopologyServiceImpl::GetChunkServerListInCopySets(
     google::protobuf::RpcController* cntl_base,
     const GetChunkServerListInCopySetsRequest* request,
@@ -809,31 +1001,60 @@ void TopologyServiceImpl::GetCopySetsInChunkServer(
 }
 
 void TopologyServiceImpl::GetCopySetsInCluster(
-                      google::protobuf::RpcController* cntl_base,
-                      const GetCopySetsInClusterRequest* request,
-                      GetCopySetsInClusterResponse* response,
-                      google::protobuf::Closure* done) {
+    google::protobuf::RpcController* cntl_base,
+    const GetCopySetsInClusterRequest* request,
+    GetCopySetsInClusterResponse* response,
+    google::protobuf::Closure* done) {
     brpc::ClosureGuard done_guard(done);
-    brpc::Controller* cntl =
-        static_cast<brpc::Controller*>(cntl_base);
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
 
-    LOG(INFO) << "Received request[log_id=" << cntl->log_id()
-              << "] from " << cntl->remote_side()
-              << " to " << cntl->local_side()
-              << ". [GetCopySetsInClusterRequest]";
+    auto localAddr = cntl->local_side();
+    auto remoteAddr = cntl->remote_side();
+    LOG(INFO)
+        << "Received request[log_id=" << cntl->log_id()
+        << "] from " << remoteAddr << " to " << localAddr
+        << ". [GetCopySetsInCluster] " << request->DebugString();
+
     topology_->GetCopySetsInCluster(request, response);
-    if (kTopoErrCodeSuccess != response->statuscode()) {
-        LOG(ERROR) << "Send response[log_id=" << cntl->log_id()
-                   << "] from " << cntl->local_side()
-                   << " to " << cntl->remote_side()
-                   << ". [GetCopySetsInClusterResponse] "
-                   << response->DebugString();
+
+    std::ostringstream errMsg;
+    errMsg << "Send response[log_id=" << cntl->log_id()
+           << "] from " << localAddr << " to " << remoteAddr
+           << ". [GetCopySetsInCluster] " << response->DebugString();
+
+    if (response->statuscode() == kTopoErrCodeSuccess) {
+        LOG(INFO) << errMsg.str();
     } else {
-        LOG(INFO) << "Send response[log_id=" << cntl->log_id()
-                  << "] from " << cntl->local_side()
-                  << " to " << cntl->remote_side()
-                  << ". [GetCopySetsInClusterResponse] copyset num: "
-                  << response->copysetinfos_size();
+        LOG(ERROR) << errMsg.str();
+    }
+}
+
+void TopologyServiceImpl::GetCopyset(
+    google::protobuf::RpcController* cntl_base,
+    const GetCopysetRequest* request,
+    GetCopysetResponse* response,
+    google::protobuf::Closure* done) {
+    brpc::ClosureGuard done_guard(done);
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+
+    auto localAddr = cntl->local_side();
+    auto remoteAddr = cntl->remote_side();
+    LOG(INFO)
+        << "Received request[log_id=" << cntl->log_id()
+        << "] from " << remoteAddr << " to " << localAddr
+        << ". [GetCopyset] " << request->DebugString();
+
+    topology_->GetCopyset(request, response);
+
+    std::ostringstream errMsg;
+    errMsg << "Send response[log_id=" << cntl->log_id()
+           << "] from " << localAddr << " to " << remoteAddr
+           << ". [GetCopyset] " << response->DebugString();
+
+    if (response->statuscode() == kTopoErrCodeSuccess) {
+        LOG(INFO) << errMsg.str();
+    } else {
+        LOG(ERROR) << errMsg.str();
     }
 }
 
@@ -933,24 +1154,19 @@ void TopologyServiceImpl::ListUnAvailCopySets(
     }
 }
 
+void TopologyServiceImpl::ListChunkFormatStatus(
+    google::protobuf::RpcController* cntl_base,
+    const ListChunkFormatStatusRequest* request,
+    ListChunkFormatStatusResponse* response, google::protobuf::Closure* done) {
+    brpc::ClosureGuard done_guard(done);
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(cntl_base);
+
+    LOG(INFO) << "Received request[log_id=" << cntl->log_id() << "] from "
+              << cntl->remote_side() << " to " << cntl->local_side()
+              << ". [ListChunkFormatStatus] " << request->DebugString();
+    topology_->ListChunkFormatStatus(request, response);
+}
+
 }  // namespace topology
 }  // namespace mds
 }  // namespace curve
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

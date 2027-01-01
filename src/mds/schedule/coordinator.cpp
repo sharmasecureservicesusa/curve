@@ -24,8 +24,11 @@
 #include <string>
 #include <memory>
 #include <thread>  //NOLINT
+#include <set>
 #include "src/mds/schedule/coordinator.h"
 #include "src/mds/topology/topology_item.h"
+#include "src/mds/schedule/operatorFactory.h"
+#include "src/mds/schedule/operatorStep.h"
 
 namespace curve {
 namespace mds {
@@ -43,6 +46,8 @@ DEFINE_bool(enableReplicaScheduler, true, "switch of replica scheduler");
 DEFINE_validator(enableReplicaScheduler, &pass_bool);
 DEFINE_bool(enableRecoverScheduler, true, "switch of recover scheduler");
 DEFINE_validator(enableRecoverScheduler, &pass_bool);
+DEFINE_bool(enableScanScheduler, true, "switch of scan scheduler");
+DEFINE_validator(enableScanScheduler, &pass_bool);
 
 Coordinator::Coordinator(const std::shared_ptr<TopoAdapter> &topo) {
     this->topo_ = topo;
@@ -81,6 +86,12 @@ void Coordinator::InitScheduler(
         schedulerController_[SchedulerType::ReplicaSchedulerType] =
             std::make_shared<ReplicaScheduler>(conf, topo_, opController_);
         LOG(INFO) << "init replica scheduler ok!";
+    }
+
+    if (conf.enableScanScheduler) {
+        schedulerController_[SchedulerType::ScanSchedulerType] =
+            std::make_shared<ScanScheduler>(conf, topo_, opController_);
+        LOG(INFO) << "init scan scheduler ok!";
     }
 }
 
@@ -146,8 +157,9 @@ ChunkServerIdType Coordinator::CopySetHeartbeat(
             return ::curve::mds::topology::UNINTIALIZE_ID;
         }
 
-        // the operator should not be dispacthed if the candidate
-        // of addPeer or transferLeader or changePeer is offline
+        // if the candidate is offline,
+        // the operators (addPeer, transferLeader, changePeer, scanPeer)
+        // should not be dispacthed
         ChunkServerInfo chunkServer;
         if (!topo_->GetChunkServerInfo(res.configChangeItem, &chunkServer)) {
             LOG(ERROR) << "coordinator can not get chunkServer "
@@ -156,8 +168,10 @@ ChunkServerIdType Coordinator::CopySetHeartbeat(
             return ::curve::mds::topology::UNINTIALIZE_ID;
         }
         bool needCheckType = (res.type == ConfigChangeType::ADD_PEER ||
-            res.type == ConfigChangeType::TRANSFER_LEADER ||
-            res.type == ConfigChangeType::CHANGE_PEER);
+                              res.type == ConfigChangeType::TRANSFER_LEADER ||
+                              res.type == ConfigChangeType::CHANGE_PEER ||
+                              res.type == ConfigChangeType::START_SCAN_PEER ||
+                              res.type == ConfigChangeType::CANCEL_SCAN_PEER);
         if (needCheckType && chunkServer.IsOffline()) {
             LOG(WARNING) << "candidate chunkserver " << chunkServer.info.id
                        << " is offline, abort config change";
@@ -321,6 +335,12 @@ bool Coordinator::ScheduleNeedRun(SchedulerType type) {
 
         case SchedulerType::ReplicaSchedulerType:
             return FLAGS_enableReplicaScheduler;
+
+        case SchedulerType::ScanSchedulerType:
+            return FLAGS_enableScanScheduler;
+
+        default:
+            return false;
     }
 }
 
@@ -337,6 +357,12 @@ std::string Coordinator::ScheduleName(SchedulerType type) {
 
         case SchedulerType::ReplicaSchedulerType:
             return "ReplicaScheduler";
+
+        case SchedulerType::ScanSchedulerType:
+            return "ScanScheduler";
+
+        default:
+            return "Unknown";
     }
 }
 
@@ -379,6 +405,7 @@ bool Coordinator::IsChunkServerRecover(const ChunkServerInfo &info) {
 
     return false;
 }
+
 }  // namespace schedule
 }  // namespace mds
 }  // namespace curve

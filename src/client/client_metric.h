@@ -30,27 +30,22 @@
 
 #include "src/common/timeutility.h"
 #include "src/client/client_common.h"
+#include "src/common/string_util.h"
 
 using curve::common::TimeUtility;
 
 namespace curve {
 namespace client {
 
-static void GetStringValue(std::ostream& os, void* arg) {
+inline void GetStringValue(std::ostream& os, void* arg) {
     os << *static_cast<std::string*>(arg);
 }
 
-static uint64_t GetUnInt64Value(void* arg) {
-    return *static_cast<uint64_t*>(arg);
-}
-
-// 悬挂IO统计，文件级别统计，方便定位
-struct IOSuspendMetric {
-    // 当前persecond计数总数
+struct SlowRequestMetric {
     bvar::Adder<uint64_t> count;
 
-    IOSuspendMetric(const std::string& prefix, const std::string& name)
-        : count(prefix, name + "_total_count") {}
+    SlowRequestMetric(const std::string& prefix, const std::string& name)
+        : count(prefix, name + "_total") {}
 };
 
 // 秒级信息统计
@@ -92,6 +87,21 @@ struct InterfaceMetric {
           latency(prefix, name + "_lat") {}
 };
 
+void CollectMetrics(InterfaceMetric* interface, int count, uint64_t u_elapsed);
+
+struct DiscardMetric {
+    explicit DiscardMetric(const std::string& prefix)
+        : totalSuccess(prefix, "discard_total_success"),
+          totalError(prefix, "discard_total_error"),
+          totalCanceled(prefix, "discard_total_canceled"),
+          pending(prefix, "discard_pending") {}
+
+    bvar::Adder<int64_t> totalSuccess;
+    bvar::Adder<int64_t> totalError;
+    bvar::Adder<int64_t> totalCanceled;
+    bvar::Adder<int64_t> pending;
+};
+
 // 文件级别metric信息统计
 struct FileMetric {
     const std::string prefix = "curve_client";
@@ -105,6 +115,7 @@ struct FileMetric {
     // 当前文件请求的最大请求字节数，这种统计方式可以很方便的看到最大值，分位值
     bvar::LatencyRecorder readSizeRecorder;
     bvar::LatencyRecorder writeSizeRecorder;
+    bvar::LatencyRecorder discardSizeRecorder;
 
     // libcurve最底层read rpc接口统计信息metric统计
     InterfaceMetric readRPC;
@@ -114,23 +125,32 @@ struct FileMetric {
     InterfaceMetric userRead;
     // 用户写请求qps、eps、rps
     InterfaceMetric userWrite;
+    // user's discard request
+    InterfaceMetric userDiscard;
+
     // get leader失败重试qps
     PerSecondMetric getLeaderRetryQPS;
 
-    // 当前文件上的悬挂IO数量
-    IOSuspendMetric suspendRPCMetric;
+    // Number of slow requests
+    SlowRequestMetric slowRequestMetric;
+
+    DiscardMetric discardMetric;
 
     explicit FileMetric(const std::string& name)
         : filename(name),
           inflightRPCNum(prefix, filename + "_inflight_rpc_num"),
           readSizeRecorder(prefix, filename + "_read_request_size_recoder"),
           writeSizeRecorder(prefix, filename + "_write_request_size_recoder"),
+          discardSizeRecorder(prefix,
+                              filename + "_discard_request_size_recoder"),
           readRPC(prefix, filename + "_read_rpc"),
           writeRPC(prefix, filename + "_write_rpc"),
           userRead(prefix, filename + "_read"),
           userWrite(prefix, filename + "_write"),
+          userDiscard(prefix, filename + "_discard"),
           getLeaderRetryQPS(prefix, filename + "_get_leader_retry_rpc"),
-          suspendRPCMetric(prefix, filename + "_suspend_io_num") {}
+          slowRequestMetric(prefix, filename + "_slow_request"),
+          discardMetric(prefix + filename) {}
 };
 
 // 用于全局mds接口统计信息调用信息统计
@@ -155,6 +175,8 @@ struct MDSClientMetric {
     InterfaceMetric getServerList;
     // GetOrAllocateSegment接口统计信息
     InterfaceMetric getOrAllocateSegment;
+    // DeAllocateSegment接口统计信息
+    InterfaceMetric deAllocateSegment;
     // RenameFile接口统计信息
     InterfaceMetric renameFile;
     // Extend接口统计信息
@@ -173,6 +195,8 @@ struct MDSClientMetric {
     InterfaceMetric getChunkServerId;
     // ListChunkServerInServer接口统计
     InterfaceMetric listChunkserverInServer;
+    // IncreaseEpoch
+    InterfaceMetric increaseEpoch;
 
     // 切换mds server总次数
     bvar::Adder<uint64_t> mdsServerChangeTimes;
@@ -180,8 +204,7 @@ struct MDSClientMetric {
     explicit MDSClientMetric(const std::string& prefix_ = "")
         : prefix(!prefix_.empty()
                      ? prefix_
-                     : "curve_mds_client_" +
-                           std::to_string(reinterpret_cast<uint64_t>(this))),
+                     : "curve_mds_client_" + common::ToHexString(this)),
           metaserverAddress(prefix, "current_metaserver_addr", GetStringValue,
                             &metaserverAddr),
           openFile(prefix, "openFile"),
@@ -191,6 +214,7 @@ struct MDSClientMetric {
           refreshSession(prefix, "refreshSession"),
           getServerList(prefix, "getServerList"),
           getOrAllocateSegment(prefix, "getOrAllocateSegment"),
+          deAllocateSegment(prefix, "deAllocateSegment"),
           renameFile(prefix, "renameFile"),
           extendFile(prefix, "extendFile"),
           deleteFile(prefix, "deleteFile"),
@@ -200,6 +224,7 @@ struct MDSClientMetric {
           registerClient(prefix, "registerClient"),
           getChunkServerId(prefix, "GetChunkServerId"),
           listChunkserverInServer(prefix, "ListChunkServerInServer"),
+          increaseEpoch(prefix, "IncreaseEpoch"),
           mdsServerChangeTimes(prefix, "mds_server_change_times") {}
 };
 
@@ -250,6 +275,10 @@ class MetricHelper {
                     fm->userWrite.bps.count << length;
                     fm->writeSizeRecorder << length;
                     break;
+                case OpType::DISCARD:
+                    fm->userDiscard.qps.count << 1;
+                    fm->userDiscard.bps.count << length;
+                    fm->discardSizeRecorder << length;
                 default:
                     break;
             }
@@ -270,6 +299,8 @@ class MetricHelper {
                 case OpType::WRITE:
                     fm->userWrite.eps.count << 1;
                     break;
+                case OpType::DISCARD:
+                    fm->userDiscard.eps.count << 1;
                 default:
                     break;
             }
@@ -294,6 +325,8 @@ class MetricHelper {
                 case OpType::WRITE:
                     fm->userWrite.rps.count << 1;
                     break;
+                case OpType::DISCARD:
+                    fm->userDiscard.rps.count << 1;
                 default:
                     break;
             }
@@ -435,6 +468,8 @@ class MetricHelper {
                 case OpType::WRITE:
                     fm->userWrite.latency << duration;
                     break;
+                case OpType::DISCARD:
+                    fm->userDiscard.latency << duration;
                 default:
                     break;
             }
@@ -453,17 +488,17 @@ class MetricHelper {
         }
     }
 
-    static void IncremIOSuspendNum(FileMetric* fm) {
+    static void IncremSlowRequestNum(FileMetric* fm) {
         if (fm != nullptr) {
-            fm->suspendRPCMetric.count << 1;
+            fm->slowRequestMetric.count << 1;
         }
     }
 
-    static void DecremIOSuspendNum(FileMetric* fm) {
+    static void DecremSlowRequestNum(FileMetric* fm) {
         if (fm != nullptr) {
-            fm->suspendRPCMetric.count.get_value() > 0
-                ? fm->suspendRPCMetric.count << -1
-                : fm->suspendRPCMetric.count << 0;
+            fm->slowRequestMetric.count.get_value() > 0
+                ? fm->slowRequestMetric.count << -1
+                : fm->slowRequestMetric.count << 0;
         }
     }
 };

@@ -33,6 +33,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <utility>
 
 #include "proto/topology.pb.h"
 #include "src/mds/topology/topology_service_manager.h"
@@ -55,7 +56,8 @@ class MockIdGenerator : public TopologyIdGenerator {
  public:
     MockIdGenerator() {}
     ~MockIdGenerator() {}
-
+    MOCK_METHOD1(initPoolsetIdGenerator, void(PoolsetIdType
+                  idMax));
     MOCK_METHOD1(initLogicalPoolIdGenerator, void(PoolIdType
                  idMax));
     MOCK_METHOD1(initPhysicalPoolIdGenerator, void(PoolIdType
@@ -69,6 +71,7 @@ class MockIdGenerator : public TopologyIdGenerator {
     MOCK_METHOD1(initCopySetIdGenerator, void(
                      const std::map<PoolIdType, CopySetIdType> &idMaxMap));
 
+    MOCK_METHOD0(GenPoolsetId, PoolsetIdType());
     MOCK_METHOD0(GenLogicalPoolId, PoolIdType());
     MOCK_METHOD0(GenPhysicalPoolId, PoolIdType());
     MOCK_METHOD0(GenZoneId, ZoneIdType());
@@ -91,6 +94,9 @@ class MockStorage : public TopologyStorage {
     MockStorage() {}
     ~MockStorage() {}
 
+    MOCK_METHOD2(LoadPoolset,
+        bool(std::unordered_map<PoolsetIdType, Poolset>
+            *poolsetMap, PoolsetIdType * maxPoolsetId));
     MOCK_METHOD2(LoadLogicalPool,
         bool(std::unordered_map<PoolIdType, LogicalPool>
             *logicalPoolMap, PoolIdType * maxLogicalPoolId));
@@ -108,6 +114,8 @@ class MockStorage : public TopologyStorage {
         bool(std::map<CopySetKey, CopySetInfo>
         *copySetMap, std::map<PoolIdType, CopySetIdType> * copySetIdMaxMap));
 
+    MOCK_METHOD1(StoragePoolset, bool(
+                     const Poolset &data));
     MOCK_METHOD1(StorageLogicalPool, bool(
                      const LogicalPool &data));
     MOCK_METHOD1(StoragePhysicalPool, bool(
@@ -121,6 +129,9 @@ class MockStorage : public TopologyStorage {
     MOCK_METHOD1(StorageCopySet, bool(
                      const CopySetInfo &data));
 
+
+    MOCK_METHOD1(DeletePoolset, bool(PoolsetIdType
+                                         id));
     MOCK_METHOD1(DeleteLogicalPool, bool(PoolIdType
                                          id));
     MOCK_METHOD1(DeletePhysicalPool, bool(PoolIdType
@@ -145,7 +156,7 @@ class MockStorage : public TopologyStorage {
     MOCK_METHOD1(UpdateChunkServer, bool(
                      const ChunkServer &data));
     MOCK_METHOD1(UpdateCopySet, bool(
-                     const CopySetInfo &data));
+                const CopySetInfo &data));
 
     MOCK_METHOD1(LoadClusterInfo,
                  bool(std::vector<ClusterInformation> *info));
@@ -153,12 +164,20 @@ class MockStorage : public TopologyStorage {
                  bool(const ClusterInformation &info));
 };
 
+class MockChunkServerRegistInfoBuilder : public ChunkServerRegistInfoBuilder {
+ public:
+     MOCK_METHOD1(BuildEpochMap, int(::google::protobuf::Map<
+        ::google::protobuf::uint64, ::google::protobuf::uint64> *epochMap));
+};
+
 class MockTopologyServiceManager : public TopologyServiceManager {
  public:
     MockTopologyServiceManager(
         std::shared_ptr<Topology> topology,
+        std::shared_ptr<TopologyStat> topologyStat,
         std::shared_ptr<curve::mds::copyset::CopysetManager> copysetManager) //NOLINT
-        : TopologyServiceManager(topology, copysetManager) {}
+        : TopologyServiceManager(topology, topologyStat, nullptr,
+                                    copysetManager, nullptr) {}
 
     ~MockTopologyServiceManager() {}
 
@@ -173,6 +192,10 @@ class MockTopologyServiceManager : public TopologyServiceManager {
     MOCK_METHOD2(GetChunkServer, void(
                      const GetChunkServerInfoRequest *request,
                      GetChunkServerInfoResponse *response));
+
+    MOCK_METHOD2(GetChunkServerInCluster, void(
+                     const GetChunkServerInClusterRequest *request,
+                     GetChunkServerInClusterResponse *response));
 
     MOCK_METHOD2(DeleteChunkServer, void(
                      const DeleteChunkServerRequest *request,
@@ -230,6 +253,10 @@ class MockTopologyServiceManager : public TopologyServiceManager {
                      const ListPhysicalPoolRequest *request,
                      ListPhysicalPoolResponse *response));
 
+    MOCK_METHOD2(ListPhysicalPoolsInPoolset,
+                 void(const ListPhysicalPoolsInPoolsetRequest* request,
+                      ListPhysicalPoolResponse* response));
+
     MOCK_METHOD2(CreateLogicalPool, void(
                      const CreateLogicalPoolRequest *request,
                      CreateLogicalPoolResponse *response));
@@ -249,6 +276,26 @@ class MockTopologyServiceManager : public TopologyServiceManager {
     MOCK_METHOD2(SetLogicalPool, void(const SetLogicalPoolRequest *request,
                                 SetLogicalPoolResponse *response));
 
+    MOCK_METHOD2(SetLogicalPoolScanState,
+                 void(const SetLogicalPoolScanStateRequest* request,
+                      SetLogicalPoolScanStateResponse* response));
+
+    MOCK_METHOD2(CreatePoolset, void(
+                     const PoolsetRequest *request,
+                     PoolsetResponse *response));
+
+     MOCK_METHOD2(DeletePoolset, void(
+                     const PoolsetRequest *request,
+                     PoolsetResponse *response));
+
+    MOCK_METHOD2(GetPoolset,
+        void(const PoolsetRequest *request,
+            PoolsetResponse *response));
+
+    MOCK_METHOD2(ListPoolset,
+        void(const ListPoolsetRequest *request,
+            ListPoolsetResponse *response));
+
     MOCK_METHOD2(GetChunkServerListInCopySets, void(
         const GetChunkServerListInCopySetsRequest *request,
         GetChunkServerListInCopySetsResponse *response));
@@ -257,9 +304,12 @@ class MockTopologyServiceManager : public TopologyServiceManager {
         const GetCopySetsInChunkServerRequest *request,
         GetCopySetsInChunkServerResponse *response));
 
-    MOCK_METHOD2(GetCopySetsInCluster, void(
-        const GetCopySetsInClusterRequest *request,
-        GetCopySetsInClusterResponse *response));
+    MOCK_METHOD2(GetCopySetsInCluster,
+                 void(const GetCopySetsInClusterRequest* request,
+                      GetCopySetsInClusterResponse* response));
+
+    MOCK_METHOD2(GetCopyset, void(const GetCopysetRequest* request,
+                                  GetCopysetResponse* response));
 
     MOCK_METHOD2(GetClusterInfo,
                  void(const GetClusterInfoRequest* request,
@@ -294,6 +344,12 @@ class MockTopologyServiceImpl : public TopologyService {
                       const PhysicalPoolRequest* request,
                       PhysicalPoolResponse* response,
                       google::protobuf::Closure* done));
+
+    MOCK_METHOD4(CreatePoolset,
+                 void(google::protobuf::RpcController* cntl_base,
+                      const PoolsetRequest* request,
+                      PoolsetResponse* response,
+                      google::protobuf::Closure* done));
 };
 
 }  // namespace topology
@@ -326,6 +382,8 @@ class MockKVStorageClient : public KVStorageClient {
     MOCK_METHOD2(Get, int(const std::string&, std::string*));
     MOCK_METHOD3(List,
         int(const std::string&, const std::string&, std::vector<std::string>*));
+    MOCK_METHOD3(List, int(const std::string&, const std::string&,
+                           std::vector<std::pair<std::string, std::string>>*));
     MOCK_METHOD1(Delete, int(const std::string&));
     MOCK_METHOD1(TxnN, int(const std::vector<Operation>&));
     MOCK_METHOD3(CompareAndSwap, int(const std::string&, const std::string&,

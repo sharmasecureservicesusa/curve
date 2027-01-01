@@ -26,6 +26,7 @@ package curve.mds.topology;
 // HTTP web can use https://github.com/dcodeIO/protobuf.js to use proto buffer
 
 option cc_generic_services = true;
+option go_package = "proto/topology";
 
 enum LogicalPoolType {
     PAGEFILE = 0;
@@ -60,6 +61,13 @@ message ClusterInfoData {
     required string clusterId = 1;
 }
 
+message PoolsetData {
+    required uint32 poolsetId = 1;
+    required string poolsetName = 2;
+    required string type = 3;
+    required string desc = 4;
+}
+
 message LogicalPoolData {
     required uint32 logicalPoolId = 1;
     required string logicalPoolName = 2;
@@ -71,12 +79,14 @@ message LogicalPoolData {
     required string redundanceAndPlacementPolicy = 8;
     required string userPolicy = 9;
     required bool availFlag = 10;
+    optional bool scanEnable = 11;
 }
 
 message PhysicalPoolData {
     required uint32 physicalPoolId = 1;
     required string physicalPoolName = 2;
     required string desc = 3;
+    optional uint32 poolsetId = 4;
 }
 
 message ZoneData {
@@ -111,6 +121,7 @@ message ChunkServerData {
     required string mountPoint = 10;
     required int64 diskCapacity = 11;
     required int64 diskUsed = 12;
+    optional string version = 13;
 }
 
 message CopysetData {
@@ -119,6 +130,8 @@ message CopysetData {
     required uint64 epoch = 3;
     repeated uint32 chunkserverIds = 4;
     optional bool availFlag = 5;
+    optional uint64 lastScanSec = 6;
+    optional bool lastScanConsistent = 7;
 }
 
 // rpc struct defination
@@ -137,6 +150,7 @@ message ChunkServerInfo {
     required uint64 diskCapacity = 9;
     required uint64 diskUsed = 10;
     optional string externalIp = 11;
+    optional string version = 12;
 }
 
 //chunkserver message
@@ -146,12 +160,23 @@ message ChunkServerRegistRequest {
     required string hostIp = 3;
     required uint32 port = 4;
     optional string externalIp = 5;
+
+    // already registed chunkserver should take chunkserverId & token
+    optional uint32 chunkServerID = 6;
+    optional string token = 7;
+    optional uint64 chunkFilepoolSize = 8;
+    optional bool   useChunkFilePoolAsWalPool = 9;
+    optional uint32 useChunkFilePoolAsWalPoolReserve = 10;
+    optional uint32 blockSize = 11;
+    optional uint32 chunkSize = 12;
 };
 
 message ChunkServerRegistResponse {
     required sint32 statusCode = 1;
     optional uint32 chunkServerID = 2;
     optional string token = 3;
+    // <FileId, epoch>
+    map<uint64, uint64> epochMap = 4;
 };
 
 message ListChunkServerRequest {
@@ -176,6 +201,14 @@ message GetChunkServerInfoRequest {
 message GetChunkServerInfoResponse {
     required sint32 statusCode = 1;
     optional ChunkServerInfo chunkServerInfo = 2;
+}
+
+message GetChunkServerInClusterRequest {
+}
+
+message GetChunkServerInClusterResponse {
+    required sint32 statusCode = 1;
+    repeated ChunkServerInfo chunkServerInfos = 2;
 }
 
 message DeleteChunkServerRequest {
@@ -223,6 +256,7 @@ message ServerRegistRequest {
     optional uint32 physicalPoolID = 8;
     optional string physicalPoolName = 9; //physicalPoolName is unique
     required string desc = 10;
+    required string poolsetName = 11;
 }
 
 message ServerRegistResponse {
@@ -304,6 +338,8 @@ message PhysicalPoolInfo {
     required uint32 physicalPoolID = 1;
     required string physicalPoolName = 2;
     optional string desc = 3;
+    required uint32 poolsetId = 4;
+    required string poolsetName = 5;
 }
 
 message PhysicalPoolRequest {
@@ -311,6 +347,7 @@ message PhysicalPoolRequest {
     optional uint32 physicalPoolID = 1;
     optional string physicalPoolName = 2;
     optional string desc = 3;
+    optional string poolsetName = 4;
 }
 
 message PhysicalPoolResponse {
@@ -321,9 +358,41 @@ message PhysicalPoolResponse {
 message ListPhysicalPoolRequest {
 }
 
+message ListPhysicalPoolsInPoolsetRequest {
+    repeated uint32 poolsetId = 1;
+}
+
 message ListPhysicalPoolResponse {
     required sint32 statusCode = 1;
     repeated PhysicalPoolInfo physicalPoolInfos = 2;
+}
+
+//poolset message
+message PoolsetRequest {
+    //use either  poolsetID or poolsetName
+    optional uint32 poolsetID = 1;
+    optional string poolsetName = 2;
+    optional string type = 3;
+    optional string desc = 4;
+}
+
+message PoolsetInfo {
+    required uint32 poolsetID = 1;
+    required string poolsetName = 2;
+    required string type = 3;
+    optional string desc = 4;
+}
+
+message PoolsetResponse {
+    required sint32 statusCode = 1;
+    optional PoolsetInfo poolsetInfo = 2;
+}
+
+message ListPoolsetRequest {}
+
+message ListPoolsetResponse {
+    required sint32 statusCode = 1;
+    repeated PoolsetInfo poolsetInfos = 2;
 }
 
 //logicalpool message
@@ -336,6 +405,7 @@ message LogicalPoolInfo {
     required bytes redundanceAndPlaceMentPolicy = 6;  //json body
     required bytes userPolicy = 7;                    //json body
     required AllocateStatus allocateStatus = 8;
+    optional bool scanEnable = 9;
 }
 
 message CreateLogicalPoolRequest {
@@ -398,6 +468,15 @@ message SetLogicalPoolResponse {
     required sint32 statusCode = 1;
 }
 
+message SetLogicalPoolScanStateRequest {
+    required uint32 logicalPoolID = 1;
+    required bool scanEnable = 2;
+}
+
+message SetLogicalPoolScanStateResponse {
+    required sint32 statusCode = 1;
+}
+
 //for client interface
 
 message GetChunkServerListInCopySetsRequest {
@@ -405,16 +484,9 @@ message GetChunkServerListInCopySetsRequest {
     repeated uint32 copysetId = 2;
 }
 
-message ChunkServerLocation {
-    required uint32 chunkServerID = 1;
-    required string hostIp = 2;
-    required uint32 port = 3;
-    optional string externalIp = 4;
-}
-
 message CopySetServerInfo {
     required uint32 copysetId = 1;
-    repeated ChunkServerLocation csLocs = 2;
+    repeated common.ChunkServerLocation csLocs = 2;
 }
 
 message GetChunkServerListInCopySetsResponse {
@@ -427,6 +499,19 @@ message GetCopySetsInChunkServerRequest {
     optional uint32 chunkServerID = 1;
     optional string hostIp = 2;
     optional uint32 port = 3;
+}
+
+message ChunkFormatStatus {
+    required string ip = 1;
+    required uint32 port = 2;
+    required uint32 chunkServerID = 3;
+    required uint32 formatPercent = 4;
+}
+
+message ListChunkFormatStatusRequest {}
+
+message ListChunkFormatStatusResponse {
+    repeated ChunkFormatStatus chunkFormatStatus = 1;
 }
 
 message GetCopySetsInChunkServerResponse {
@@ -443,11 +528,23 @@ message GetClusterInfoResponse {
 }
 
 message GetCopySetsInClusterRequest {
+    // Filter copysets which in scaning
+    optional bool filterScaning = 1;
 }
 
 message GetCopySetsInClusterResponse {
     required sint32 statusCode = 1;
     repeated common.CopysetInfo copysetInfos = 2;
+}
+
+message GetCopysetRequest {
+    required uint32 logicalPoolId = 1;
+    required uint32 copysetId = 2;
+}
+
+message GetCopysetResponse {
+    required sint32 statusCode = 1;
+    optional common.CopysetInfo copysetInfo = 2;
 }
 
 message SetCopysetsAvailFlagRequest {
@@ -472,10 +569,11 @@ service TopologyService {
     rpc RegistChunkServer(ChunkServerRegistRequest) returns (ChunkServerRegistResponse);
     rpc ListChunkServer(ListChunkServerRequest) returns (ListChunkServerResponse);
     rpc GetChunkServer(GetChunkServerInfoRequest) returns (GetChunkServerInfoResponse);
+    rpc GetChunkServerInCluster(GetChunkServerInClusterRequest) returns (GetChunkServerInClusterResponse);
     rpc DeleteChunkServer(DeleteChunkServerRequest) returns (DeleteChunkServerResponse);
     rpc SetChunkServer(SetChunkServerStatusRequest) returns (SetChunkServerStatusResponse);
 
-    rpc RegistServer(ServerRegistRequest)            returns (ServerRegistResponse);
+    rpc RegistServer(ServerRegistRequest)     returns (ServerRegistResponse);
     rpc GetServer(GetServerRequest)           returns (GetServerResponse);
     rpc DeleteServer(DeleteServerRequest)     returns (DeleteServerResponse);
     rpc ListZoneServer(ListZoneServerRequest) returns (ListZoneServerResponse);
@@ -485,23 +583,30 @@ service TopologyService {
     rpc GetZone(ZoneRequest)                  returns (ZoneResponse);
     rpc ListPoolZone(ListPoolZoneRequest)     returns (ListPoolZoneResponse);
 
+    rpc CreatePhysicalPool(PhysicalPoolRequest)              returns (PhysicalPoolResponse);
+    rpc DeletePhysicalPool(PhysicalPoolRequest)              returns (PhysicalPoolResponse);
+    rpc GetPhysicalPool(PhysicalPoolRequest)                 returns (PhysicalPoolResponse);
+    rpc ListPhysicalPool(ListPhysicalPoolRequest)            returns (ListPhysicalPoolResponse);
+    rpc ListPhysicalPoolsInPoolset(ListPhysicalPoolsInPoolsetRequest)  returns (ListPhysicalPoolResponse);
 
-    rpc CreatePhysicalPool(PhysicalPoolRequest)     returns (PhysicalPoolResponse);
-    rpc DeletePhysicalPool(PhysicalPoolRequest)     returns (PhysicalPoolResponse);
-    rpc GetPhysicalPool(PhysicalPoolRequest)        returns (PhysicalPoolResponse);
-    rpc ListPhysicalPool(ListPhysicalPoolRequest)   returns (ListPhysicalPoolResponse);
+    rpc CreatePoolset(PoolsetRequest)          returns (PoolsetResponse);
+    rpc DeletePoolset(PoolsetRequest)          returns (PoolsetResponse);
+    rpc GetPoolset(PoolsetRequest)             returns (PoolsetResponse);
+    rpc ListPoolset(ListPoolsetRequest)        returns (ListPoolsetResponse);
 
     rpc CreateLogicalPool(CreateLogicalPoolRequest)       returns (CreateLogicalPoolResponse);
     rpc DeleteLogicalPool(DeleteLogicalPoolRequest)    returns (DeleteLogicalPoolResponse);
     rpc GetLogicalPool(GetLogicalPoolRequest)           returns (GetLogicalPoolResponse);
     rpc ListLogicalPool(ListLogicalPoolRequest)         returns (ListLogicalPoolResponse);
     rpc SetLogicalPool(SetLogicalPoolRequest) returns(SetLogicalPoolResponse);
+    rpc SetLogicalPoolScanState(SetLogicalPoolScanStateRequest) returns (SetLogicalPoolScanStateResponse);
 
     rpc GetChunkServerListInCopySets(GetChunkServerListInCopySetsRequest) returns (GetChunkServerListInCopySetsResponse);
     rpc GetCopySetsInChunkServer(GetCopySetsInChunkServerRequest) returns (GetCopySetsInChunkServerResponse);
     rpc GetCopySetsInCluster(GetCopySetsInClusterRequest) returns (GetCopySetsInClusterResponse);
+    rpc GetCopyset(GetCopysetRequest) returns (GetCopysetResponse);
     rpc GetClusterInfo(GetClusterInfoRequest) returns (GetClusterInfoResponse);
     rpc SetCopysetsAvailFlag(SetCopysetsAvailFlagRequest) returns (SetCopysetsAvailFlagResponse);
     rpc ListUnAvailCopySets(ListUnAvailCopySetsRequest) returns (ListUnAvailCopySetsResponse);
+    rpc ListChunkFormatStatus(ListChunkFormatStatusRequest) returns (ListChunkFormatStatusResponse);
 }
-

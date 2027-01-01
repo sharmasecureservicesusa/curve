@@ -73,7 +73,7 @@ int SnapshotCoreImpl::CreateSnapshotPre(const std::string &file,
             snapshotNum--;
         }
     }
-    if (snapshotNum >= maxSnapshotLimit_) {
+    if (snapshotNum >= static_cast<int>(maxSnapshotLimit_)) {
         LOG(ERROR) << "Snapshot count reach the max limit.";
         return kErrCodeSnapshotCountReachLimit;
     }
@@ -112,6 +112,7 @@ int SnapshotCoreImpl::CreateSnapshotPre(const std::string &file,
 
     UUID uuid = UUIDGenerator().GenerateUUID();
     SnapshotInfo info(uuid, user, file, snapshotName);
+    info.SetPoolset(fInfo.poolset);
     info.SetStatus(Status::pending);
     ret = metaStore_->AddSnapshot(info);
     if (ret < 0) {
@@ -173,7 +174,7 @@ void SnapshotCoreImpl::HandleCreateSnapshotTask(
     UUID uuid = task->GetUuid();
     uint64_t seqNum = info->GetSeqNum();
     bool existIndexData = false;
-    if (kUnInitializeSeqNum ==  seqNum) {
+    if (kUnInitializeSeqNum == seqNum) {
         ret = CreateSnapshotOnCurvefs(fileName, info, task);
         if (ret < 0) {
             LOG(ERROR) << "CreateSnapshotOnCurvefs error, "
@@ -212,11 +213,7 @@ void SnapshotCoreImpl::HandleCreateSnapshotTask(
     task->SetProgress(kProgressCreateSnapshotOnCurvefsComplete);
     task->UpdateMetric();
     if (task->IsCanceled()) {
-        ret = StartCancel(task);
-        if (kErrCodeSuccess == ret) {
-            CancelAfterCreateSnapshotOnCurvefs(task);
-        }
-        return;
+        return CancelAfterCreateSnapshotOnCurvefs(task);
     }
 
     ChunkIndexData indexData;
@@ -270,11 +267,7 @@ void SnapshotCoreImpl::HandleCreateSnapshotTask(
     }
 
     if (task->IsCanceled()) {
-        ret = StartCancel(task);
-        if (kErrCodeSuccess == ret) {
-            CancelAfterCreateChunkIndexData(task);
-        }
-        return;
+        return CancelAfterCreateChunkIndexData(task);
     }
 
     FileSnapMap fileSnapshotMap;
@@ -320,11 +313,8 @@ void SnapshotCoreImpl::HandleCreateSnapshotTask(
     task->UpdateMetric();
 
     if (task->IsCanceled()) {
-        ret = StartCancel(task);
-        if (kErrCodeSuccess == ret) {
-            CancelAfterTransferSnapshotData(task, indexData, fileSnapshotMap);
-        }
-        return;
+        return CancelAfterTransferSnapshotData(
+            task, indexData, fileSnapshotMap);
     }
 
     ret = DeleteSnapshotOnCurvefs(*info);
@@ -337,12 +327,8 @@ void SnapshotCoreImpl::HandleCreateSnapshotTask(
 
     LockGuard lockGuard(task->GetLockRef());
     if (task->IsCanceled()) {
-        // Cancel的逻辑与前面一致
-        ret = StartCancel(task);
-        if (kErrCodeSuccess == ret) {
-            CancelAfterTransferSnapshotData(task, indexData, fileSnapshotMap);
-        }
-        return;
+        return CancelAfterTransferSnapshotData(
+            task, indexData, fileSnapshotMap);
     }
 
     HandleCreateSnapshotSuccess(task);
@@ -570,11 +556,23 @@ int SnapshotCoreImpl::CreateSnapshotOnCurvefs(
     info->SetFileLength(snapInfo.length);
     info->SetStripeUnit(snapInfo.stripeUnit);
     info->SetStripeCount(snapInfo.stripeCount);
+    info->SetPoolset(snapInfo.poolset);
     info->SetCreateTime(snapInfo.ctime);
 
-    ret = metaStore_->UpdateSnapshot(*info);
+    auto compareAndSet = [&](SnapshotInfo* snapinfo) {
+        if (nullptr != snapinfo) {
+            auto status = snapinfo->GetStatus();
+            if (info->GetStatus() != status) {
+                info->SetStatus(status);
+            }
+        }
+        return info;
+    };
+
+    auto uuid = info->GetUuid();
+    ret = metaStore_->CASSnapshot(uuid, compareAndSet);
     if (ret < 0) {
-        LOG(ERROR) << "UpdateSnapshot error, "
+        LOG(ERROR) << "CASSnapshot error, "
                    << " ret = " << ret
                    << ", fileName = " << fileName
                    << ", uuid = " << task->GetUuid();
@@ -856,6 +854,9 @@ int SnapshotCoreImpl::TransferSnapshotData(
                 task->SetTracker(tracker);
                 tracker->AddOneTrace();
                 threadPool_->PushTask(task);
+            } else {
+                DLOG(INFO) << "find data object exist, skip chunkDataName = "
+                           << chunkDataName.ToDataChunkKey();
             }
         }
         if (tracker->GetTaskNum() >= snapshotCoreThreadNum_) {
@@ -1118,7 +1119,8 @@ int SnapshotCoreImpl::BuildSnapshotMap(const std::string &fileName,
     std::vector<SnapshotInfo> snapInfos;
     int ret = metaStore_->GetSnapshotList(fileName, &snapInfos);
     for (auto &snap : snapInfos) {
-        if (snap.GetSeqNum() != seqNum) {
+        if (snap.GetSeqNum() != seqNum &&
+            snap.GetSeqNum() != kUnInitializeSeqNum) {
             ChunkIndexDataName name(snap.GetFileName(), snap.GetSeqNum());
             ChunkIndexData indexData;
             ret = dataStore_->GetChunkIndexData(name, &indexData);
@@ -1159,6 +1161,31 @@ int SnapshotCoreImpl::HandleCancelUnSchduledSnapshotTask(
     return kErrCodeSuccess;
 }
 
+
+int SnapshotCoreImpl::HandleCancelScheduledSnapshotTask(
+    std::shared_ptr<SnapshotTaskInfo> task) {
+    LockGuard lockGuard(task->GetLockRef());
+
+    if (task->IsFinish()) {
+        return kErrCodeCannotCancelFinished;
+    }
+
+    auto ret = StartCancel(task);
+    if (kErrCodeSuccess == ret) {
+        task->Cancel();
+    } else {
+        auto& snapInfo = task->GetSnapshotInfo();
+        LOG(ERROR) << "HandleCancelSchduledSnapshotTask failed: "
+                   << ", ret = " << ret
+                   << ", uuid = " << snapInfo.GetUuid()
+                   << ", fileName = " << snapInfo.GetFileName()
+                   << ", snapshotName = " << snapInfo.GetSnapshotName()
+                   << ", seqNum = " << snapInfo.GetSeqNum()
+                   << ", createTime = " << snapInfo.GetCreateTime();
+    }
+
+    return ret;
+}
+
 }  // namespace snapshotcloneserver
 }  // namespace curve
-

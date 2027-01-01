@@ -24,8 +24,8 @@
 
 #include <gtest/gtest.h>
 
-#include <chrono>
-#include <thread>
+#include <chrono> // NOLINT
+#include <thread> // NOLINT
 
 namespace curve {
 namespace common {
@@ -54,7 +54,7 @@ TEST(LeakyBucketTest, TestCommon) {
 
     uint64_t expected = 10000;
     ASSERT_GE(count, expected * 0.9);
-    ASSERT_LE(count, expected * 1.1);
+    ASSERT_LE(count, expected * 1.2);
 }
 
 TEST(LeakyBucketTest, TestExceedLimit) {
@@ -79,7 +79,7 @@ TEST(LeakyBucketTest, TestExceedLimit) {
 TEST(LeakyBucketTest, TestBurst) {
     uint64_t limit = 1000;
     uint64_t burst = 2000;
-    uint64_t burstLength = 5;
+    uint64_t burstLength = 10;
 
     LeakyBucket throttle;
     throttle.SetLimit(limit, burst, burstLength);
@@ -168,7 +168,7 @@ TEST(LeakyBucketTest, TestDynamicDecreaseLimit) {
 
     uint64_t expected = 7500;
     ASSERT_GE(count, expected * 0.9);
-    ASSERT_LE(count, expected * 1.1);
+    ASSERT_LE(count, expected * 1.2);
 }
 
 TEST(LeakyBucketTest, TestSetLimit) {

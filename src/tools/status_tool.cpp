@@ -82,10 +82,20 @@ int StatusTool::Init(const std::string& command) {
         etcdInited_ = true;
     }
     if (CommandNeedSnapshotClone(command)) {
-        if (snapshotClient_->Init(FLAGS_snapshotCloneAddr,
-                                  FLAGS_snapshotCloneDummyPort) != 0) {
-            std::cout << "Init snapshotClient failed!" << std::endl;
-            return -1;
+        int snapshotRet = snapshotClient_->Init(FLAGS_snapshotCloneAddr,
+                                  FLAGS_snapshotCloneDummyPort);
+        switch (snapshotRet) {
+            case 0:
+                // success
+                break;
+            case 1:
+                // no snapshot clone server
+                noSnapshotServer_ = true;
+                break;
+            default:
+                // -1 and other
+                std::cout << "Init snapshotClient failed!" << std::endl;
+                return -1;
         }
     }
     return 0;
@@ -104,17 +114,14 @@ bool StatusTool::CommandNeedSnapshotClone(const std::string& command) {
 }
 
 bool StatusTool::SupportCommand(const std::string& command) {
-    return (command == kSpaceCmd || command == kStatusCmd
-                                 || command == kChunkserverListCmd
-                                 || command == kChunkserverStatusCmd
-                                 || command == kMdsStatusCmd
-                                 || command == kEtcdStatusCmd
-                                 || command == kClientStatusCmd
-                                 || command == kClientListCmd
-                                 || command == kSnapshotCloneStatusCmd
-                                 || command == kClusterStatusCmd
-                                 || command == kServerListCmd
-                                 || command == kLogicalPoolList);
+    return (command == kSpaceCmd || command == kStatusCmd ||
+            command == kChunkserverListCmd ||
+            command == kChunkserverStatusCmd || command == kMdsStatusCmd ||
+            command == kEtcdStatusCmd || command == kClientStatusCmd ||
+            command == kClientListCmd || command == kSnapshotCloneStatusCmd ||
+            command == kClusterStatusCmd || command == kServerListCmd ||
+            command == kLogicalPoolList || command == kScanStatusCmd ||
+            command == kFormatStatusCmd);
 }
 
 void StatusTool::PrintHelp(const std::string& cmd) {
@@ -132,18 +139,20 @@ void StatusTool::PrintHelp(const std::string& cmd) {
         std::cout << " [-snapshotCloneAddr=127.0.0.1:5555]"
                   << " [-confPath=/etc/curve/tools.conf]";
     }
+
     if (cmd == kChunkserverListCmd) {
         std::cout << " [-offline] [-unhealthy] [-checkHealth=false]"
                   << " [-confPath=/etc/curve/tools.conf]"
                   << " [-checkCSAlive]";
-    }
-    if (cmd == kClientStatusCmd) {
+    } else if (cmd == kClientStatusCmd) {
         std::cout << " [-detail] [-confPath=/etc/curve/tools.conf]";
-    }
-    if (cmd == kClientListCmd) {
+    } else if (cmd == kClientListCmd) {
         std::cout << " [-listClientInRepo=false]"
                   << " [-confPath=/etc/curve/tools.conf]";
+    } else if (cmd == kScanStatusCmd) {
+        std::cout << " [-logicalPoolId=1] [-copysetId=1]" << std::endl;
     }
+
     std::cout << std::endl;
 }
 
@@ -198,6 +207,32 @@ int StatusTool::SpaceCmd() {
               << ", created file size = "
               << spaceInfo.currentFileSize / mds::kGB
               << "GB(" << createdFileRatio * 100 << "%)" << std::endl;
+
+    std::cout << "Every Logicalpool Space info:" << std::endl;
+    for (const auto &i : spaceInfo.lpoolspaceinfo) {
+    std::cout << "logicalPool: name = "<< i.second.poolName
+              << ", poolid = " << i.first
+              << ", total = "<< i.second.totalCapacity / mds::kGB << "GB"
+              << ", used = " << i.second.allocatedSize / mds::kGB << "GB"
+              << ", left = " << (i.second.totalCapacity -
+                                i.second.allocatedSize) / mds::kGB
+              << "GB"<< std::endl;
+    }
+    return 0;
+}
+
+int StatusTool::FormatStatusCmd() {
+    std::vector<curve::mds::topology::ChunkFormatStatus> formatStatus;
+    int res = mdsClient_->ListChunkFormatStatus(&formatStatus);
+    if (res != 0) {
+        std::cout << "ListChunkserversInCluster fail!" << std::endl;
+        return -1;
+    }
+    for (auto stat : formatStatus) {
+        std::cout << "ip:" << stat.ip() << " port:" << stat.port()
+                  << " id:" << stat.chunkserverid()
+                  << " format percent:" << stat.formatpercent() << std::endl;
+    }
     return 0;
 }
 
@@ -208,14 +243,26 @@ int StatusTool::ChunkServerListCmd() {
         std::cout << "ListChunkserversInCluster fail!" << std::endl;
         return -1;
     }
+
     std::cout << "curve chunkserver list: " << std::endl;
     uint64_t total = 0;
     uint64_t online = 0;
     uint64_t offline = 0;
     uint64_t unstable = 0;
+    uint64_t pendding = 0;
+    uint64_t retired = 0;
+    uint64_t penddingCopyset = 0;
     for (auto& chunkserver : chunkservers) {
         auto csId = chunkserver.chunkserverid();
-        double unhealthyRatio;
+        std::vector<CopysetInfo> copysets;
+        int ret = mdsClient_->GetCopySetsInChunkServer(csId, &copysets);
+        if (ret != 0) {
+            std::cout << "GetCopySetsInChunkServer fail, chunkserver id = "
+                      << csId;
+            return -1;
+        }
+
+        double unhealthyRatio = 0.0;
         if (FLAGS_checkCSAlive) {
             // 发RPC重置online状态
             std::string csAddr = chunkserver.hostip()
@@ -251,6 +298,13 @@ int StatusTool::ChunkServerListCmd() {
             }
             online++;
         }
+        if (chunkserver.status() == ChunkServerStatus::PENDDING) {
+            pendding++;
+            penddingCopyset += copysets.size();
+        }
+        if (chunkserver.status() == ChunkServerStatus::RETIRED) {
+            retired++;
+        }
         total++;
         std::cout << "chunkServerID = " << csId
                   << ", diskType = " << chunkserver.disktype()
@@ -262,6 +316,7 @@ int StatusTool::ChunkServerListCmd() {
                   << DiskState_Name(chunkserver.diskstatus())
                   << ", onlineState = "
                   << OnlineState_Name(chunkserver.onlinestate())
+                  << ", copysetNum = " << copysets.size()
                   << ", mountPoint = " << chunkserver.mountpoint()
                   << ", diskCapacity = " << chunkserver.diskcapacity()
                             / curve::mds::kGB << " GB"
@@ -281,6 +336,10 @@ int StatusTool::ChunkServerListCmd() {
         std::cout <<", unstable: " << unstable;
     }
     std::cout << ", offline: " << offline << std::endl;
+
+    std::cout << "pendding: " << pendding
+              << ", penddingCopyset: " << penddingCopyset
+              << ", retired:" << retired << std::endl;
     return 0;
 }
 
@@ -356,6 +415,7 @@ int StatusTool::LogicalPoolListCmd() {
                   << ", physicalPoolID = " << lgPool.physicalpoolid()
                   << ", type = "
                   << curve::mds::topology::LogicalPoolType_Name(lgPool.type())
+                  << ", scanEnable = " << lgPool.scanenable()
                   << ", allocateStatus = "
                   << curve::mds::topology::
                   AllocateStatus_Name(lgPool.allocatestatus())
@@ -464,7 +524,8 @@ bool StatusTool::IsClusterHeatlhy() {
     }
 
     // 4、检查snapshot clone server状态
-    if (!CheckServiceHealthy(ServiceName::kSnapshotCloneServer)) {
+    if (!noSnapshotServer_ &&
+        !CheckServiceHealthy(ServiceName::kSnapshotCloneServer)) {
         ret = false;
     }
 
@@ -607,6 +668,10 @@ int StatusTool::PrintEtcdStatus() {
 
 int StatusTool::PrintSnapshotCloneStatus() {
     std::cout << "SnapshotCloneServer status:" << std::endl;
+    if (noSnapshotServer_) {
+        std::cout << "No SnapshotCloneServer" << std::endl;
+        return 0;
+    }
     std::string version;
     std::vector<std::string> failedList;
     int res = versionTool_->GetAndCheckSnapshotCloneVersion(&version,
@@ -671,6 +736,49 @@ int StatusTool::ClientListCmd() {
     return 0;
 }
 
+int StatusTool::ScanStatusCmd() {
+    if (FLAGS_logicalPoolId != 0 && FLAGS_copysetId != 0) {
+        CopysetInfo copysetInfo;
+        auto lpid = FLAGS_logicalPoolId;
+        auto copysetId = FLAGS_copysetId;
+        if (mdsClient_->GetCopyset(lpid, copysetId, &copysetInfo) != 0) {
+            std::cout << "GetCopyset fail!" << std::endl;
+            return -1;
+        }
+
+        std::cout
+            << "Scan status for copyset("
+            << lpid << "," << copysetId << "):" << std::endl
+            << "  scaning=" << copysetInfo.scaning()
+            << "  lastScanSec=" << copysetInfo.lastscansec()
+            << "  lastScanConsistent=" << copysetInfo.lastscanconsistent()
+            << std::endl;
+
+        return 0;
+    }
+
+    std::vector<CopysetInfo> copysetInfos;
+    if (mdsClient_->GetCopySetsInCluster(&copysetInfos, true) != 0) {
+        std::cout << "GetCopySetsInCluster fail!" << std::endl;
+        return -1;
+    }
+
+    int count = 0;
+    std::cout << "Scaning copysets: " << copysetInfos.size();
+    for (auto& copysetInfo : copysetInfos) {
+        if (count % 5 == 0) {
+            std::cout << std::endl;
+        }
+        std::cout << "  (" << copysetInfo.logicalpoolid()
+                  << "," << copysetInfo.copysetid() << ")";
+        count++;
+    }
+
+    std::cout << std::endl;
+
+    return 0;
+}
+
 int CheckUseWalPool(const std::map<PoolIdType, std::vector<ChunkServerInfo>>
                      &poolChunkservers,
                      bool *useWalPool,
@@ -691,8 +799,8 @@ int CheckUseWalPool(const std::map<PoolIdType, std::vector<ChunkServerInfo>>
                     << csAddr << " fail!" << std::endl;
             ret = -1;
         }
-        std::string raftLogProtocol = curve::chunkserver::UriParser
-                                      ::GetProtocolFromUri(metricValue);
+        std::string raftLogProtocol =
+            curve::common::UriParser ::GetProtocolFromUri(metricValue);
         *useWalPool =  kProtocalCurve == raftLogProtocol ? true : false;
 
         // check whether use chunkfilepool as walpool from chunkserver conf metric  // NOLINT
@@ -759,7 +867,7 @@ int PrintChunkserverOnlineStatus(
     int i = 0;
     for (ChunkServerIdType csId :  offlineRecover) {
         i++;
-        if (i == offlineRecover.size()) {
+        if (i == static_cast<int>(offlineRecover.size())) {
             std::cout << csId;
         } else {
             std::cout << csId << ", ";
@@ -858,6 +966,7 @@ int StatusTool::PrintChunkserverStatus(bool checkLeftSize) {
     // check use walpool
     ret = CheckUseWalPool(poolChunkservers, &useWalPool,
                           &useChunkFilePoolAsWalPool, metricClient_);
+
     // get chunkserver left size
     std::map<PoolIdType, std::vector<uint64_t>> poolChunkLeftSize;
     std::map<PoolIdType, std::vector<uint64_t>> poolWalSegmentLeftSize;
@@ -875,10 +984,10 @@ int StatusTool::PrintChunkserverStatus(bool checkLeftSize) {
     if (useWalPool && !useChunkFilePoolAsWalPool) {
         PrintCsLeftSizeStatistics("walfilepool", poolWalSegmentLeftSize);
     } else if (useChunkFilePoolAsWalPool) {
-        std::cout << "No walpool left size fount, "
+        std::cout << "No walpool left size found, "
                   << "use chunkfilepool as walpool!\n";
     } else {
-        std::cout << "No walpool left size fount, "
+        std::cout << "No walpool left size found, "
                   << "no walpool used!\n";
     }
     return ret;
@@ -892,6 +1001,9 @@ void StatusTool::PrintCsLeftSizeStatistics(const std::string& name,
         return;
     }
     for (const auto& leftSize : poolLeftSize) {
+        if (leftSize.second.empty()) {
+            continue;
+        }
         uint64_t min = leftSize.second[0];
         uint64_t max = leftSize.second[0];
         double sum = 0;
@@ -956,7 +1068,9 @@ int StatusTool::GetSpaceInfo(SpaceInfo* spaceInfo) {
     }
     // 从metric获取space信息
     for (const auto& lgPool : lgPools) {
+        LogicalpoolSpaceInfo   lpinfo;
         std::string poolName = lgPool.logicalpoolname();
+        lpinfo.poolName = poolName;
         std::string metricName = GetPoolTotalChunkSizeName(poolName);
         uint64_t size;
         int res = mdsClient_->GetMetric(metricName, &size);
@@ -965,6 +1079,7 @@ int StatusTool::GetSpaceInfo(SpaceInfo* spaceInfo) {
             return -1;
         }
         spaceInfo->totalChunkSize += size;
+        lpinfo.totalChunkSize +=size;
         metricName = GetPoolUsedChunkSizeName(poolName);
         res = mdsClient_->GetMetric(metricName, &size);
         if (res != 0) {
@@ -972,6 +1087,7 @@ int StatusTool::GetSpaceInfo(SpaceInfo* spaceInfo) {
             return -1;
         }
         spaceInfo->usedChunkSize += size;
+        lpinfo.usedChunkSize += size;
         metricName = GetPoolLogicalCapacityName(poolName);
         res = mdsClient_->GetMetric(metricName, &size);
         if (res != 0) {
@@ -979,6 +1095,7 @@ int StatusTool::GetSpaceInfo(SpaceInfo* spaceInfo) {
             return -1;
         }
         spaceInfo->totalCapacity += size;
+        lpinfo.totalCapacity += size;
         metricName = GetPoolLogicalAllocName(poolName);
         res = mdsClient_->GetMetric(metricName, &size);
         if (res != 0) {
@@ -986,6 +1103,10 @@ int StatusTool::GetSpaceInfo(SpaceInfo* spaceInfo) {
             return -1;
         }
         spaceInfo->allocatedSize += size;
+        lpinfo.allocatedSize += size;
+        spaceInfo->lpoolspaceinfo.insert(
+                std::pair<uint32_t, LogicalpoolSpaceInfo>(
+                    lgPool.logicalpoolid(), lpinfo));
     }
     // 获取RecycleBin的分配大小
     res = mdsClient_->GetAllocatedSize(curve::mds::RECYCLEBINDIR,
@@ -1026,6 +1147,10 @@ int StatusTool::RunCommand(const std::string &cmd) {
         return PrintClusterStatus();
     } else if (cmd == kClientListCmd) {
         return ClientListCmd();
+    } else if (cmd == kScanStatusCmd) {
+        return ScanStatusCmd();
+    } else if (cmd == kFormatStatusCmd) {
+        return FormatStatusCmd();
     } else {
         std::cout << "Command not supported!" << std::endl;
         return -1;

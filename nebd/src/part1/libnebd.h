@@ -47,6 +47,12 @@ typedef enum LIBAIO_OP {
     LIBAIO_OP_FLUSH,
 } LIBAIO_OP;
 
+typedef struct NebdOpenFlags {
+    int exclusive;
+} NebdOpenFlags;
+
+void nebd_lib_init_open_flags(NebdOpenFlags* flags);
+
 struct NebdClientAioContext;
 
 // nebd回调函数的类型
@@ -70,6 +76,8 @@ struct NebdClientAioContext {
  */
 int nebd_lib_init(void);
 
+int nebd_lib_init_with_conf(const char* confPath);
+
 /**
  *  @brief 反初始化nebd
  *  @param none
@@ -83,6 +91,8 @@ int nebd_lib_uninit(void);
  *  @return 成功返回文件fd，失败返回错误码
  */
 int nebd_lib_open(const char* filename);
+int nebd_lib_open_with_flags(const char* filename,
+                             const NebdOpenFlags* openflags);
 
 /**
  *  @brief close文件
@@ -117,7 +127,7 @@ int nebd_lib_pwrite(int fd, const void* buf, off_t offset, size_t length);
  *         context：异步请求的上下文，包含请求所需的信息以及回调
  *  @return 成功返回0，失败返回错误码
  */
-int nebd_lib_discard(int fd, NebdClientAioContext* context);
+int nebd_lib_discard(int fd, struct NebdClientAioContext* context);
 
 /**
  *  @brief 读文件，异步函数
@@ -125,7 +135,7 @@ int nebd_lib_discard(int fd, NebdClientAioContext* context);
  *         context：异步请求的上下文，包含请求所需的信息以及回调
  *  @return 成功返回0，失败返回错误码
  */
-int nebd_lib_aio_pread(int fd, NebdClientAioContext* context);
+int nebd_lib_aio_pread(int fd, struct NebdClientAioContext* context);
 
 /**
  *  @brief 写文件，异步函数
@@ -133,7 +143,7 @@ int nebd_lib_aio_pread(int fd, NebdClientAioContext* context);
  *         context：异步请求的上下文，包含请求所需的信息以及回调
  *  @return 成功返回0，失败返回错误码
  */
-int nebd_lib_aio_pwrite(int fd, NebdClientAioContext* context);
+int nebd_lib_aio_pwrite(int fd, struct NebdClientAioContext* context);
 
 /**
  *  @brief sync文件
@@ -149,6 +159,8 @@ int nebd_lib_sync(int fd);
  */
 int64_t nebd_lib_filesize(int fd);
 
+int64_t nebd_lib_blocksize(int fd);
+
 /**
  *  @brief resize文件
  *  @param fd：文件的fd
@@ -163,7 +175,7 @@ int nebd_lib_resize(int fd, int64_t size);
  *         context：异步请求的上下文，包含请求所需的信息以及回调
  *  @return 成功返回0，失败返回错误码
  */
-int nebd_lib_flush(int fd, NebdClientAioContext* context);
+int nebd_lib_flush(int fd, struct NebdClientAioContext* context);
 
 /**
  *  @brief 获取文件info

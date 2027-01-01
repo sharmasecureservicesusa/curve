@@ -47,7 +47,7 @@ const std::string kTestPrefix = "RcvSCSTest";  // NOLINT
 const uint64_t testFile1Length = 10ULL * 1024 * 1024 * 1024;
 const uint64_t chunkSize = 16ULL * 1024 * 1024;
 const uint64_t segmentSize = 32ULL * 1024 * 1024;
-const uint64_t chunkSplitSize = 65536;
+const uint64_t chunkSplitSize = 8388608;
 
 // 测试文件只写2个segment
 const uint64_t testFile1AllocSegmentNum = 2;
@@ -68,6 +68,8 @@ const char *kChunkServerIpPort3 = "127.0.0.1:10026";
 const char *kSnapshotCloneServerIpPort = "127.0.0.1:10027";
 const char *kSnapshotCloneServerDummyServerPort = "12002";
 const char *kLeaderCampaginPrefix = "snapshotcloneserverleaderlock1";
+
+static const char *kDefaultPoolset = "default";
 
 const int kMdsDummyPort = 10028;
 
@@ -118,11 +120,11 @@ const std::vector<std::string> mdsConfigOptions{
 };
 
 const std::vector<std::string> mdsConf1{
-    { " --graceful_quit_on_sigterm" },
-    std::string(" --confPath=") + kMdsConfigPath,
-    std::string(" --log_dir=") + kLogPath,
-    std::string(" --segmentSize=") + std::to_string(segmentSize),
-    { " --stderrthreshold=3" },
+    { "--graceful_quit_on_sigterm" },
+    std::string("--confPath=") + kMdsConfigPath,
+    std::string("--log_dir=") + kLogPath,
+    std::string("--segmentSize=") + std::to_string(segmentSize),
+    { "--stderrthreshold=3" },
 };
 
 const std::vector<std::string> chunkserverConfigOptions{
@@ -131,8 +133,11 @@ const std::vector<std::string> chunkserverConfigOptions{
     std::string("s3.config_path=") + kS3ConfigPath,
     std::string("curve.root_username") + mdsRootUser_,
     std::string("curve.root_password") + mdsRootPassword_,
+    "chunkfilepool.allocated_by_percent=false",
     "walfilepool.use_chunk_file_pool=false",
-    "walfilepool.enable_get_segment_from_pool=false"
+    "walfilepool.enable_get_segment_from_pool=false",
+    "global.block_size=4096",
+    "global.meta_page_size=4096",
 };
 
 const std::vector<std::string> csClientConfigOptions{
@@ -146,65 +151,65 @@ const std::vector<std::string> snapClientConfigOptions{
 const std::vector<std::string> s3ConfigOptions{};
 
 const std::vector<std::string> chunkserverConf1{
-    { " --graceful_quit_on_sigterm" },
-    { " -chunkServerStoreUri=local://./" + kTestPrefix + "1/" },
-    { " -chunkServerMetaUri=local://./" + kTestPrefix +
+    { "--graceful_quit_on_sigterm" },
+    { "-chunkServerStoreUri=local://./" + kTestPrefix + "1/" },
+    { "-chunkServerMetaUri=local://./" + kTestPrefix +
       "1/chunkserver.dat" },  // NOLINT
-    { " -copySetUri=local://./" + kTestPrefix + "1/copysets" },
-    { " -raftSnapshotUri=curve://./" + kTestPrefix + "1/copysets" },
-    { " -recycleUri=local://./" + kTestPrefix + "1/recycler" },
-    { " -chunkFilePoolDir=./" + kTestPrefix + "1/chunkfilepool/" },
-    { " -chunkFilePoolMetaPath=./" + kTestPrefix +
+    { "-copySetUri=local://./" + kTestPrefix + "1/copysets" },
+    { "-raftSnapshotUri=curve://./" + kTestPrefix + "1/copysets" },
+    { "-recycleUri=local://./" + kTestPrefix + "1/recycler" },
+    { "-chunkFilePoolDir=./" + kTestPrefix + "1/chunkfilepool/" },
+    { "-chunkFilePoolMetaPath=./" + kTestPrefix +
       "1/chunkfilepool.meta" },  // NOLINT
-    std::string(" -conf=") + kCSConfigPath,
-    { " -raft_sync_segments=true" },
-    std::string(" --log_dir=") + kLogPath,
-    { " --stderrthreshold=3" },
-    { " -raftLogUri=curve://./" + kTestPrefix + "1/copysets" },
-    { " -walFilePoolDir=./" + kTestPrefix + "1/walfilepool/" },
-    { " -walFilePoolMetaPath=./" + kTestPrefix +
+    std::string("-conf=") + kCSConfigPath,
+    { "-raft_sync_segments=true" },
+    std::string("--log_dir=") + kLogPath,
+    { "--stderrthreshold=3" },
+    { "-raftLogUri=curve://./" + kTestPrefix + "1/copysets" },
+    { "-walFilePoolDir=./" + kTestPrefix + "1/walfilepool/" },
+    { "-walFilePoolMetaPath=./" + kTestPrefix +
         "1/walfilepool.meta" },
 };
 
 const std::vector<std::string> chunkserverConf2{
-    { " --graceful_quit_on_sigterm" },
-    { " -chunkServerStoreUri=local://./" + kTestPrefix + "2/" },
-    { " -chunkServerMetaUri=local://./" + kTestPrefix +
+    { "--graceful_quit_on_sigterm" },
+    { "-chunkServerStoreUri=local://./" + kTestPrefix + "2/" },
+    { "-chunkServerMetaUri=local://./" + kTestPrefix +
       "2/chunkserver.dat" },  // NOLINT
-    { " -copySetUri=local://./" + kTestPrefix + "2/copysets" },
-    { " -raftSnapshotUri=curve://./" + kTestPrefix + "2/copysets" },
-    { " -recycleUri=local://./" + kTestPrefix + "2/recycler" },
-    { " -chunkFilePoolDir=./" + kTestPrefix + "2/chunkfilepool/" },
-    { " -chunkFilePoolMetaPath=./" + kTestPrefix +
+    { "-copySetUri=local://./" + kTestPrefix + "2/copysets" },
+    { "-raftSnapshotUri=curve://./" + kTestPrefix + "2/copysets" },
+    { "-recycleUri=local://./" + kTestPrefix + "2/recycler" },
+    { "-chunkFilePoolDir=./" + kTestPrefix + "2/chunkfilepool/" },
+    { "-chunkFilePoolMetaPath=./" + kTestPrefix +
       "2/chunkfilepool.meta" },  // NOLINT
-    std::string(" -conf=") + kCSConfigPath,
-    { " -raft_sync_segments=true" },
-    std::string(" --log_dir=") + kLogPath,
-    { " --stderrthreshold=3" },
-    { " -raftLogUri=curve://./" + kTestPrefix + "2/copysets" },
-    { " -walFilePoolDir=./" + kTestPrefix + "2/walfilepool/" },
-    { " -walFilePoolMetaPath=./" + kTestPrefix +
+    std::string("-conf=") + kCSConfigPath,
+    { "-raft_sync_segments=true" },
+    std::string("--log_dir=") + kLogPath,
+    { "--stderrthreshold=3" },
+    { "-raftLogUri=curve://./" + kTestPrefix + "2/copysets" },
+    { "-walFilePoolDir=./" + kTestPrefix + "2/walfilepool/" },
+    { "-walFilePoolMetaPath=./" + kTestPrefix +
         "2/walfilepool.meta" },
 };
 
 const std::vector<std::string> chunkserverConf3{
-    { " --graceful_quit_on_sigterm" },
-    { " -chunkServerStoreUri=local://./" + kTestPrefix + "3/" },
-    { " -chunkServerMetaUri=local://./" + kTestPrefix +
+    { "--graceful_quit_on_sigterm" },
+    { "-chunkServerStoreUri=local://./" + kTestPrefix + "3/" },
+    { "-chunkServerMetaUri=local://./" + kTestPrefix +
       "3/chunkserver.dat" },  // NOLINT
-    { " -copySetUri=local://./" + kTestPrefix + "3/copysets" },
-    { " -raftSnapshotUri=curve://./" + kTestPrefix + "3/copysets" },
-    { " -recycleUri=local://./" + kTestPrefix + "3/recycler" },
-    { " -chunkFilePoolDir=./" + kTestPrefix + "3/chunkfilepool/" },
-    { " -chunkFilePoolMetaPath=./" + kTestPrefix +
+    { "-copySetUri=local://./" + kTestPrefix + "3/copysets" },
+    { "-raftSnapshotUri=curve://./" + kTestPrefix + "3/copysets" },
+    { "-recycleUri=local://./" + kTestPrefix + "3/recycler" },
+    { "-chunkFilePoolDir=./" + kTestPrefix + "3/chunkfilepool/" },
+    { "-chunkFilePoolMetaPath=./" + kTestPrefix +
       "3/chunkfilepool.meta" },  // NOLINT
-    std::string(" -conf=") + kCSConfigPath,
-    { " -raft_sync_segments=true" },
-    std::string(" --log_dir=") + kLogPath,
-    { " --stderrthreshold=3" },
-    { " -raftLogUri=curve://./" + kTestPrefix + "3/copysets" },
-    { " -walFilePoolDir=./" + kTestPrefix + "3/walfilepool/" },
-    { " -walFilePoolMetaPath=./" + kTestPrefix +
+    std::string("-conf=") + kCSConfigPath,
+    { "-raft_sync_segments=true" },
+    std::string("--log_dir=") + kLogPath,
+    { "--stderrthreshold=3" },
+    { "-raftLogUri=curve://./" + kTestPrefix + "3/copysets" },
+    { "-walFilePoolDir=./" + kTestPrefix + "3/walfilepool/" },
+    { "-walFilePoolMetaPath=./" + kTestPrefix +
         "3/walfilepool.meta" },
 };
 
@@ -230,9 +235,9 @@ const std::vector<std::string> snapshotcloneserverConfigOptions{
 };
 
 const std::vector<std::string> snapshotcloneConf{
-    std::string(" --conf=") + kSCSConfigPath,
-    std::string(" --log_dir=") + kLogPath,
-    { " --stderrthreshold=3" },
+    std::string("--conf=") + kSCSConfigPath,
+    std::string("--log_dir=") + kLogPath,
+    { "--stderrthreshold=3" },
 };
 
 const std::vector<std::string> clientConfigOptions{
@@ -266,7 +271,7 @@ class SnapshotCloneServerTest : public ::testing::Test {
         // 启动etcd
         pid_t pid = cluster_->StartSingleEtcd(
             1, kEtcdClientIpPort, kEtcdPeerIpPort,
-            std::vector<std::string>{ " --name " + kTestPrefix });
+            std::vector<std::string>{ "--name=" + kTestPrefix });
         LOG(INFO) << "etcd 1 started on " << kEtcdClientIpPort
                   << "::" << kEtcdPeerIpPort << ", pid = " << pid;
         ASSERT_GT(pid, 0);
@@ -512,9 +517,10 @@ class SnapshotCloneServerTest : public ::testing::Test {
         } else {
             seqNum = 1;  // 克隆新文件使用初始版本号1
         }
-        int ret = snapClient_->CreateCloneFile(testFile1_,
-            fileName, UserInfo_t(mdsRootUser_, mdsRootPassword_),
-            testFile1Length, seqNum, chunkSize, 0, 0, fInfoOut);
+        int ret = snapClient_->CreateCloneFile(
+                testFile1_, fileName,
+                UserInfo_t(mdsRootUser_, mdsRootPassword_), testFile1Length,
+                seqNum, chunkSize, 0, 0, kDefaultPoolset, fInfoOut);
         return ret;
     }
 
@@ -716,7 +722,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverSnapshotWhenNotCreateSnapOnCurvefs) {
     SnapshotInfo snapInfo(uuid1, testUser1_, testFile1_,
                         "snapxxx", 0, chunkSize,
                         segmentSize, testFile1Length,
-                        0, 0, 0,
+                        0, 0, kDefaultPoolset, 0,
                         Status::pending);
     cluster_->metaStore_->AddSnapshot(snapInfo);
 
@@ -745,7 +751,7 @@ TEST_F(SnapshotCloneServerTest,
     SnapshotInfo snapInfo(uuid1, testUser1_, testFile1_,
                         "snapxxx", 0, chunkSize,
                         segmentSize, testFile1Length,
-                        0, 0, 0,
+                        0, 0, kDefaultPoolset, 0,
                         Status::pending);
     cluster_->metaStore_->AddSnapshot(snapInfo);
 
@@ -773,7 +779,7 @@ TEST_F(SnapshotCloneServerTest,
     std::string uuid1 = UUIDGenerator().GenerateUUID();
     SnapshotInfo snapInfo(uuid1, testUser1_, testFile1_, "snapxxx", seq,
                         chunkSize, segmentSize, testFile1Length,
-                        0, 0, 0,
+                        0, 0, kDefaultPoolset, 0,
                         Status::pending);
     cluster_->metaStore_->AddSnapshot(snapInfo);
 
@@ -836,7 +842,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneHasNotCreateCloneFile) {
     std::string dstFile = "/RcvItUser1/TestRecoverCloneHasNotCreateCloneFile";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, 0, 0, 0,
+                     dstFile, kDefaultPoolset, 0, 0, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCreateCloneFile,
                      CloneStatus::cloning);
@@ -866,7 +872,7 @@ TEST_F(SnapshotCloneServerTest,
         "/RcvItUser1/TestRecoverCloneHasCreateCloneFileSuccessNotReturn";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, 0, 0, 0,
+                     dstFile, kDefaultPoolset, 0, 0, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCreateCloneFile,
                      CloneStatus::cloning);
@@ -894,7 +900,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneHasNotCreateCloneMeta) {
     std::string dstFile = "/RcvItUser1/TestRecoverCloneHasNotCreateCloneMeta";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCreateCloneMeta,
                      CloneStatus::cloning);
@@ -928,7 +934,7 @@ TEST_F(SnapshotCloneServerTest,
         "/RcvItUser1/TestRecoverCloneCreateCloneMetaSuccessNotReturn";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCreateCloneMeta,
                      CloneStatus::cloning);
@@ -960,7 +966,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneHasNotCreateCloneChunk) {
     std::string dstFile = "/RcvItUser1/TestRecoverCloneHasNotCreateCloneChunk";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCreateCloneChunk,
                      CloneStatus::cloning);
@@ -996,7 +1002,7 @@ TEST_F(SnapshotCloneServerTest,
         "/RcvItUser1/TestRecoverCloneCreateCloneChunkSuccessNotReturn";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCreateCloneChunk,
                      CloneStatus::cloning);
@@ -1030,7 +1036,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneHasNotCompleteCloneMeta) {
     std::string dstFile = "/RcvItUser1/TestRecoverCloneHasNotCompleteCloneMeta";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCompleteCloneMeta,
                      CloneStatus::cloning);
@@ -1068,7 +1074,7 @@ TEST_F(SnapshotCloneServerTest,
         "/RcvItUser1/TestRecoverCloneCompleteCloneMetaSuccessNotReturn";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCompleteCloneMeta,
                      CloneStatus::cloning);
@@ -1104,7 +1110,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneHasNotRecoverChunk) {
     std::string dstFile = "/RcvItUser1/TestRecoverCloneHasNotRecoverChunk";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kRecoverChunk,
                      CloneStatus::cloning);
@@ -1143,7 +1149,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneRecoverChunkSuccssNotReturn) {
         "/RcvItUser1/TestRecoverCloneRecoverChunkSuccssNotReturn";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kRecoverChunk,
                      CloneStatus::cloning);
@@ -1181,7 +1187,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneHasNotCompleteCloneFile) {
     std::string dstFile = "/RcvItUser1/TestRecoverCloneHasNotCompleteCloneFile";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCompleteCloneFile,
                      CloneStatus::cloning);
@@ -1223,7 +1229,7 @@ TEST_F(SnapshotCloneServerTest,
         "/RcvItUser1/TestRecoverCloneCompleteCloneFileSuccessNotReturn";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kCompleteCloneFile,
                      CloneStatus::cloning);
@@ -1263,7 +1269,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneHasNotChangeOwner) {
     std::string dstFile = "/RcvItUser1/TestRecoverCloneHasNotChangeOwner";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kChangeOwner,
                      CloneStatus::cloning);
@@ -1306,7 +1312,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneChangeOwnerSuccessNotReturn) {
         "/RcvItUser1/TestRecoverCloneChangeOwnerSuccessNotReturn";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kChangeOwner,
                      CloneStatus::cloning);
@@ -1348,7 +1354,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneHasNotRenameCloneFile) {
     std::string dstFile = "/RcvItUser1/TestRecoverCloneHasNotRenameCloneFile";
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kRenameCloneFile,
                      CloneStatus::cloning);
@@ -1396,7 +1402,7 @@ TEST_F(SnapshotCloneServerTest,
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kClone, testFile1_,
-                     dstFile, fInfoOut.id, fInfoOut.id, 0,
+                     dstFile, kDefaultPoolset, fInfoOut.id, fInfoOut.id, 0,
                      CloneFileType::kFile, false,
                      CloneStep::kRenameCloneFile,
                      CloneStatus::cloning);
@@ -1422,7 +1428,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneLazyHasNotCreateCloneFile) {
     std::string uuid1 = UUIDGenerator().GenerateUUID();
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, 0, 0, 0,
+                     testFile1_, kDefaultPoolset, 0, 0, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCreateCloneFile,
                      CloneStatus::recovering);
@@ -1458,7 +1464,7 @@ TEST_F(SnapshotCloneServerTest,
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, 0, 0, 0,
+                     testFile1_, kDefaultPoolset, 0, 0, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCreateCloneFile,
                      CloneStatus::recovering);
@@ -1493,7 +1499,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneLazyHasNotCreateCloneMeta) {
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCreateCloneMeta,
                      CloneStatus::recovering);
@@ -1533,7 +1539,7 @@ TEST_F(SnapshotCloneServerTest,
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCreateCloneMeta,
                      CloneStatus::recovering);
@@ -1572,7 +1578,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneLazyHasNotCreateCloneChunk) {
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCreateCloneChunk,
                      CloneStatus::recovering);
@@ -1614,7 +1620,7 @@ TEST_F(SnapshotCloneServerTest,
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCreateCloneChunk,
                      CloneStatus::recovering);
@@ -1655,7 +1661,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneLazyHasNotCompleteCloneMeta) {
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCompleteCloneMeta,
                      CloneStatus::recovering);
@@ -1699,7 +1705,7 @@ TEST_F(SnapshotCloneServerTest,
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCompleteCloneMeta,
                      CloneStatus::recovering);
@@ -1742,7 +1748,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneLazyHasNotChangeOwner) {
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kChangeOwner,
                      CloneStatus::recovering);
@@ -1788,7 +1794,7 @@ TEST_F(SnapshotCloneServerTest,
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kChangeOwner,
                      CloneStatus::recovering);
@@ -1833,7 +1839,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneLazyHasNotRenameCloneFile) {
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kRenameCloneFile,
                      CloneStatus::recovering);
@@ -1882,7 +1888,7 @@ TEST_F(SnapshotCloneServerTest,
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kRenameCloneFile,
                      CloneStatus::recovering);
@@ -1930,7 +1936,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneLazyHasNotRecoverChunk) {
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kRecoverChunk,
                      CloneStatus::recovering);
@@ -1976,7 +1982,7 @@ TEST_F(SnapshotCloneServerTest,
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kRecoverChunk,
                      CloneStatus::recovering);
@@ -2021,7 +2027,7 @@ TEST_F(SnapshotCloneServerTest, TestRecoverCloneLazyHasNotCompleteCloneFile) {
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCompleteCloneFile,
                      CloneStatus::recovering);
@@ -2069,7 +2075,7 @@ TEST_F(SnapshotCloneServerTest,
 
     CloneInfo cloneInfo(uuid1, testUser1_,
                      CloneTaskType::kRecover, snapId,
-                     testFile1_, fInfoOut.id, testFd1_, 0,
+                     testFile1_, kDefaultPoolset, fInfoOut.id, testFd1_, 0,
                      CloneFileType::kSnapshot, true,
                      CloneStep::kCompleteCloneFile,
                      CloneStatus::recovering);

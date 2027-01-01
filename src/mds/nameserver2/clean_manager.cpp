@@ -23,6 +23,7 @@
 #include <memory>
 #include <vector>
 #include "src/mds/nameserver2/clean_manager.h"
+#include "src/common/concurrent/count_down_event.h"
 
 namespace curve {
 namespace mds {
@@ -40,6 +41,10 @@ bool CleanManager::Stop(void) {
     return taskMgr_->Stop();
 }
 
+void CleanManager::InitDLockOptions(std::shared_ptr<DLockOpts> dlockOpts) {
+    dlockOpts_ = dlockOpts;
+}
+
 bool CleanManager::SubmitDeleteSnapShotFileJob(const FileInfo &fileInfo,
                             std::shared_ptr<AsyncDeleteSnapShotEntity> entity) {
     auto taskID = static_cast<TaskIDType>(fileInfo.id());
@@ -55,6 +60,28 @@ bool CleanManager::SubmitDeleteCommonFileJob(const FileInfo &fileInfo) {
         std::make_shared<CommonFileCleanTask>(taskID, cleanCore_,
                                             fileInfo);
     return taskMgr_->PushTask(commonFileCleanTask);
+}
+
+bool CleanManager::SubmitCleanDiscardSegmentJob(
+    const std::string& cleanSegmentKey,
+    const DiscardSegmentInfo& discardSegmentInfo,
+    curve::common::CountDownEvent* counter) {
+    // get dlock
+    dlockOpts_->pfx = std::to_string(discardSegmentInfo.fileinfo().id());
+    dlock_ = std::make_shared<DLock>(*dlockOpts_);
+    if (0 == dlock_->Init()) {
+        LOG(ERROR) << "Init DLock error"
+                << ", pfx = " << dlockOpts_->pfx
+                << ", retryTimes = " << dlockOpts_->retryTimes
+                << ", ctx_timeoutMS = " << dlockOpts_->ctx_timeoutMS
+                << ", ttlSec = " << dlockOpts_->ttlSec;
+        return false;
+    }
+
+    auto task = std::make_shared<SegmentCleanTask>(
+        cleanCore_, cleanSegmentKey, discardSegmentInfo, counter, dlock_);
+    task->SetTaskID(reinterpret_cast<TaskIDType>(task.get()));
+    return taskMgr_->PushTask(task);
 }
 
 bool CleanManager::RecoverCleanTasks(void) {
@@ -92,6 +119,61 @@ bool CleanManager::RecoverCleanTasks(void) {
 
 std::shared_ptr<Task> CleanManager::GetTask(TaskIDType id) {
     return taskMgr_->GetTask(id);
+}
+
+bool CleanDiscardSegmentTask::Start() {
+    if (!running_.exchange(true)) {
+        LOG(INFO) << "start CleanDiscardSegmentTask";
+        taskThread_ = curve::common::Thread(
+            &CleanDiscardSegmentTask::ScanAndExecTask, this);
+        return true;
+    }
+
+    LOG(WARNING) << "CleanDiscardSegmentTask has already started";
+    return false;
+}
+
+bool CleanDiscardSegmentTask::Stop() {
+    if (running_.exchange(false)) {
+        LOG(INFO) << "stop CleanDiscardSegmentTask...";
+        sleeper_.interrupt();
+        taskThread_.join();
+        LOG(INFO) << "stop CleanDiscardSegmentTask success";
+        return true;
+    }
+
+    LOG(WARNING) << "CleanDiscardSegmentTask has already stopped";
+    return false;
+}
+
+void CleanDiscardSegmentTask::ScanAndExecTask() {
+    std::map<std::string, DiscardSegmentInfo> discardSegments;
+
+    while (sleeper_.wait_for(std::chrono::milliseconds(scanIntervalMs_))) {
+        discardSegments.clear();
+        auto err = storage_->ListDiscardSegment(&discardSegments);
+        if (err != StoreStatus::OK) {
+            LOG(ERROR) << "ListDiscardSegment failed";
+            continue;
+        }
+
+        auto count = discardSegments.size();
+        if (count == 0) {
+            continue;
+        }
+
+        curve::common::CountDownEvent counter(count);
+        for (const auto& kv : discardSegments) {
+            if (!cleanManager_->SubmitCleanDiscardSegmentJob(
+                    kv.first, kv.second, &counter)) {
+                LOG(ERROR) << "SubmitCleanDiscardSegmentJob failed";
+                counter.Signal();
+            }
+        }
+
+        // wait all submitted jobs finish
+        counter.Wait();
+    }
 }
 
 }  // namespace mds

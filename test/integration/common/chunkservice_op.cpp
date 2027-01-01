@@ -21,11 +21,14 @@
  */
 
 #include "test/integration/common/chunkservice_op.h"
+
+#include "include/curve_compiler_specific.h"
 #include "proto/chunk.pb.h"
 
 namespace curve {
 namespace chunkserver {
 
+static constexpr uint32_t kOpRequestAlignSize = 4096;
 const PageSizeType kPageSize = kOpRequestAlignSize;
 
 int ChunkServiceOp::WriteChunk(struct ChunkServiceOpConf *opConf,
@@ -304,6 +307,7 @@ int ChunkServiceOp::GetChunkInfo(struct ChunkServiceOpConf *opConf,
         switch (response.chunksn().size()) {
         case 2:
             *snapSn = response.chunksn(1);
+            FALLTHROUGH_INTENDED;
         case 1:
             *curSn = response.chunksn(0);
             break;

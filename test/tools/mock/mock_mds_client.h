@@ -48,7 +48,8 @@ class MockMDSClient : public MDSClient {
     MOCK_METHOD3(GetSegmentInfo, GetSegmentRes(const std::string&,
                                         uint64_t, PageFileSegment*));
     MOCK_METHOD2(DeleteFile, int(const std::string&, bool));
-    MOCK_METHOD2(CreateFile, int(const std::string&, uint64_t));
+    MOCK_METHOD1(CreateFile, int(const CreateFileContext&));
+    MOCK_METHOD2(ExtendVolume, int(const std::string&, uint64_t));
     MOCK_METHOD3(GetChunkServerListInCopySet, int(const PoolIdType&,
                     const CopySetIdType&, std::vector<ChunkServerLocation>*));
     MOCK_METHOD3(GetChunkServerListInCopySets, int(const PoolIdType&,
@@ -74,7 +75,9 @@ class MockMDSClient : public MDSClient {
                                         std::vector<CopysetInfo>*));
     MOCK_METHOD2(GetCopySetsInChunkServer, int(const std::string&,
                                         std::vector<CopysetInfo>*));
-    MOCK_METHOD1(GetCopySetsInCluster, int(std::vector<CopysetInfo>*));
+
+    MOCK_METHOD2(GetCopySetsInCluster, int(std::vector<CopysetInfo>*, bool));
+
     MOCK_METHOD1(ListServersInCluster,  int(std::vector<ServerInfo>*));
     MOCK_METHOD1(ListChunkServersInCluster,
                     int(std::vector<ChunkServerInfo>*));

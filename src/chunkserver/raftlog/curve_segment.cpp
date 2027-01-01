@@ -63,10 +63,10 @@ int CurveSegment::create() {
     std::string path(_path);
     butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, _first_index);
     char* metaPage = new char[_meta_page_size];
-    memset(metaPage, 0, sizeof(metaPage));
+    memset(metaPage, 0, _meta_page_size);
     memcpy(metaPage, &_meta.bytes, sizeof(_meta.bytes));
     int res = _walFilePool->GetFile(path, metaPage);
-    delete metaPage;
+    delete[] metaPage;
     if (res != 0) {
         LOG(ERROR) << "Get segment from chunk file pool fail!";
         return -1;
@@ -80,7 +80,7 @@ int CurveSegment::create() {
         return -1;
     }
     res = ::lseek(_fd, _meta_page_size, SEEK_SET);
-    if (res != _meta_page_size) {
+    if (res != static_cast<int>(_meta_page_size)) {
         LOG(ERROR) << "lseek fail! error: " << strerror(errno);
         return -1;
     }
@@ -217,6 +217,8 @@ int CurveSegment::load(braft::ConfigurationManager* configuration_manager) {
 
     if (_is_open) {
         _last_index = actual_last_index;
+    } else {
+        _offset_and_term.shrink_to_fit();
     }
 
     // seek to end, for opening segment
@@ -229,12 +231,12 @@ int CurveSegment::load(braft::ConfigurationManager* configuration_manager) {
 int CurveSegment::_load_meta() {
     char* metaPage = new char[_meta_page_size];
     int res = ::pread(_fd, metaPage, _meta_page_size, 0);
-    if (res != _meta_page_size) {
-        delete metaPage;
+    if (res != static_cast<int>(_meta_page_size)) {
+        delete[] metaPage;
         return -1;
     }
     memcpy(&_meta.bytes, metaPage, sizeof(_meta.bytes));
-    delete metaPage;
+    delete[] metaPage;
     LOG(INFO) << "loaded bytes: " << _meta.bytes;
     return 0;
 }
@@ -435,8 +437,11 @@ int CurveSegment::append(const braft::LogEntry* entry) {
         data.copy_to(write_buf + kEntryHeaderSize, real_length);
         int ret = ::pwrite(_direct_fd, write_buf, to_write, _meta.bytes);
         free(write_buf);
-        if (ret != to_write) {
-            LOG(ERROR) << "Fail to write directly to fd=" << _direct_fd;
+        if (ret != static_cast<int>(to_write)) {
+            LOG(ERROR) << "Fail to write directly to fd=" << _direct_fd
+                       << ", buf=" << static_cast<void*>(write_buf)
+                       << ", size=" << to_write << ", offset=" << _meta.bytes
+                       << ", error=" << berror();
             return -1;
         }
     } else {
@@ -482,7 +487,7 @@ int CurveSegment::_update_meta_page() {
         ret = ::pwrite(_fd, metaPage, _meta_page_size, 0);
     }
     free(metaPage);
-    if (ret != _meta_page_size) {
+    if (ret != static_cast<int>(_meta_page_size)) {
         LOG(ERROR) << "Fail to write meta page into fd="
                    << (FLAGS_enableWalDirectWrite ? _direct_fd : _fd)
                    << ", path: " << _path << berror();
@@ -607,6 +612,9 @@ int CurveSegment::close(bool will_sync) {
             ret = braft::raft_fsync(_fd);
         }
     }
+
+    _offset_and_term.shrink_to_fit();
+
     if (ret == 0) {
         _is_open = false;
         const int rc = ::rename(old_path.c_str(), new_path.c_str());
@@ -634,21 +642,7 @@ int CurveSegment::sync(bool will_sync) {
     }
 }
 
-static void* run_unlink(void* arg) {
-    std::string* file_path = (std::string*) arg;
-    butil::Timer timer;
-    timer.start();
-    int ret = ::unlink(file_path->c_str());
-    timer.stop();
-    BRAFT_VLOG << "unlink " << *file_path << " ret " << ret
-               << " time: " << timer.u_elapsed();
-    delete file_path;
-
-    return NULL;
-}
-
 int CurveSegment::unlink() {
-    int ret = 0;
     std::string path(_path);
     if (_is_open) {
         butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN,

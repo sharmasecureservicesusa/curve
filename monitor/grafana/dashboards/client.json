@@ -1,5 +1,4 @@
 {
-  "dashboard": {
   "annotations": {
     "list": [
       {
@@ -16,8 +15,8 @@
   "editable": true,
   "gnetId": null,
   "graphTooltip": 0,
-  "id": 8,
-  "iteration": 1573439562666,
+  "id": 2,
+  "iteration": 1642600280647,
   "links": [],
   "panels": [
     {
@@ -331,6 +330,7 @@
         {
           "aliasColors": {},
           "bars": false,
+          "collapsed": true,
           "dashLength": 10,
           "dashes": false,
           "fill": 1,
@@ -868,7 +868,6 @@
           "dashes": false,
           "datasource": "Prometheus",
           "fill": 1,
-          "fillGradient": 0,
           "gridPos": {
             "h": 8,
             "w": 12,
@@ -892,9 +891,7 @@
           "linewidth": 1,
           "links": [],
           "nullPointMode": "null",
-          "options": {
-            "dataLinks": []
-          },
+          "options": {},
           "percentage": false,
           "pointradius": 2,
           "points": false,
@@ -960,7 +957,6 @@
           "dashes": false,
           "datasource": "Prometheus",
           "fill": 1,
-          "fillGradient": 0,
           "gridPos": {
             "h": 8,
             "w": 12,
@@ -984,9 +980,7 @@
           "linewidth": 1,
           "links": [],
           "nullPointMode": "null",
-          "options": {
-            "dataLinks": []
-          },
+          "options": {},
           "percentage": false,
           "pointradius": 2,
           "points": false,
@@ -1151,14 +1145,16 @@
         {
           "aliasColors": {},
           "bars": false,
+          "collapsed": true,
           "dashLength": 10,
           "dashes": false,
           "fill": 1,
+          "fillGradient": 0,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 44
+            "y": 4
           },
           "id": 2,
           "legend": {
@@ -1174,7 +1170,9 @@
           "linewidth": 1,
           "links": [],
           "nullPointMode": "null",
-          "options": {},
+          "options": {
+            "dataLinks": []
+          },
           "percentage": false,
           "pointradius": 2,
           "points": false,
@@ -1240,11 +1238,12 @@
           "datasource": "Prometheus",
           "description": "每秒get leader的重试rpc次数",
           "fill": 1,
+          "fillGradient": 0,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 44
+            "y": 4
           },
           "id": 18,
           "interval": "",
@@ -1262,7 +1261,9 @@
           "linewidth": 1,
           "links": [],
           "nullPointMode": "null",
-          "options": {},
+          "options": {
+            "dataLinks": []
+          },
           "percentage": false,
           "pointradius": 2,
           "points": false,
@@ -1338,6 +1339,7 @@
         {
           "aliasColors": {},
           "bars": false,
+          "collapsed": true,
           "dashLength": 10,
           "dashes": false,
           "datasource": "Prometheus",
@@ -1529,186 +1531,6 @@
             "x": 0,
             "y": 13
           },
-          "id": 48,
-          "interval": "",
-          "legend": {
-            "avg": false,
-            "current": true,
-            "max": false,
-            "min": false,
-            "show": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "nullPointMode": "null",
-          "options": {
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 2,
-          "points": false,
-          "renderer": "flot",
-          "seriesOverrides": [],
-          "spaceLength": 10,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "expr": "{__name__=~\"curve_client_[[file:regex]]_.*read_rpc_eps\", instance=~\"$client\"}",
-              "format": "time_series",
-              "intervalFactor": 1,
-              "legendFormat": "",
-              "refId": "A"
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeRegions": [],
-          "timeShift": null,
-          "title": "read_rpc_eps",
-          "tooltip": {
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "type": "graph",
-          "xaxis": {
-            "buckets": null,
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": null
-          }
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "dashLength": 10,
-          "dashes": false,
-          "datasource": "Prometheus",
-          "fill": 1,
-          "fillGradient": 0,
-          "gridPos": {
-            "h": 8,
-            "w": 12,
-            "x": 12,
-            "y": 13
-          },
-          "id": 49,
-          "interval": "",
-          "legend": {
-            "avg": false,
-            "current": true,
-            "max": false,
-            "min": false,
-            "show": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "nullPointMode": "null",
-          "options": {
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 2,
-          "points": false,
-          "renderer": "flot",
-          "seriesOverrides": [],
-          "spaceLength": 10,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "expr": "{__name__=~\"curve_client_[[file:regex]]_.*write_rpc_eps\", instance=~\"$client\"}",
-              "format": "time_series",
-              "intervalFactor": 1,
-              "legendFormat": "",
-              "refId": "A"
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeRegions": [],
-          "timeShift": null,
-          "title": "write_rpc_eps",
-          "tooltip": {
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "type": "graph",
-          "xaxis": {
-            "buckets": null,
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": null
-          }
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "dashLength": 10,
-          "dashes": false,
-          "datasource": "Prometheus",
-          "fill": 1,
-          "fillGradient": 0,
-          "gridPos": {
-            "h": 8,
-            "w": 12,
-            "x": 0,
-            "y": 21
-          },
           "id": 20,
           "interval": "",
           "legend": {
@@ -1805,7 +1627,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 21
+            "y": 13
           },
           "id": 22,
           "interval": "",
@@ -1896,7 +1718,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 29
+            "y": 21
           },
           "id": 33,
           "interval": "",
@@ -1988,7 +1810,7 @@
             "h": 8,
             "w": 12,
             "x": 12,
-            "y": 29
+            "y": 21
           },
           "id": 21,
           "interval": "",
@@ -2076,11 +1898,12 @@
           "dashes": false,
           "datasource": "Prometheus",
           "fill": 1,
+          "fillGradient": 0,
           "gridPos": {
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 37
+            "y": 29
           },
           "id": 17,
           "interval": "",
@@ -2097,7 +1920,9 @@
           "linewidth": 1,
           "links": [],
           "nullPointMode": "null",
-          "options": {},
+          "options": {
+            "dataLinks": []
+          },
           "percentage": false,
           "pointradius": 2,
           "points": false,
@@ -2173,6 +1998,7 @@
         {
           "aliasColors": {},
           "bars": false,
+          "collapsed": true,
           "dashLength": 10,
           "dashes": false,
           "fill": 1,
@@ -2181,7 +2007,7 @@
             "h": 8,
             "w": 12,
             "x": 0,
-            "y": 6
+            "y": 38
           },
           "id": 42,
           "legend": {
@@ -2257,99 +2083,6 @@
             "align": false,
             "alignLevel": null
           }
-        },
-        {
-          "aliasColors": {},
-          "bars": false,
-          "dashLength": 10,
-          "dashes": false,
-          "fill": 1,
-          "fillGradient": 0,
-          "gridPos": {
-            "h": 8,
-            "w": 12,
-            "x": 12,
-            "y": 6
-          },
-          "id": 47,
-          "legend": {
-            "alignAsTable": true,
-            "avg": false,
-            "current": true,
-            "max": true,
-            "min": false,
-            "show": true,
-            "sort": "max",
-            "sortDesc": true,
-            "total": false,
-            "values": true
-          },
-          "lines": true,
-          "linewidth": 1,
-          "links": [],
-          "nullPointMode": "null",
-          "options": {
-            "dataLinks": []
-          },
-          "percentage": false,
-          "pointradius": 2,
-          "points": false,
-          "renderer": "flot",
-          "seriesOverrides": [],
-          "spaceLength": 10,
-          "stack": false,
-          "steppedLine": false,
-          "targets": [
-            {
-              "expr": "{__name__=~\"curve_mds_client_.*lat_latency\"}",
-              "refId": "B"
-            },
-            {
-              "expr": "{__name__=~\"curve_mds_client_.*lat_latency_.*\"}",
-              "hide": true,
-              "refId": "A"
-            }
-          ],
-          "thresholds": [],
-          "timeFrom": null,
-          "timeRegions": [],
-          "timeShift": null,
-          "title": "client2mds_rpc_lat",
-          "tooltip": {
-            "shared": true,
-            "sort": 0,
-            "value_type": "individual"
-          },
-          "type": "graph",
-          "xaxis": {
-            "buckets": null,
-            "mode": "time",
-            "name": null,
-            "show": true,
-            "values": []
-          },
-          "yaxes": [
-            {
-              "format": "µs",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            },
-            {
-              "format": "short",
-              "label": null,
-              "logBase": 1,
-              "max": null,
-              "min": null,
-              "show": true
-            }
-          ],
-          "yaxis": {
-            "align": false,
-            "alignLevel": null
-          }
         }
       ],
       "title": "与MDS通信指标",
@@ -2357,7 +2090,7 @@
     }
   ],
   "refresh": false,
-  "schemaVersion": 18,
+  "schemaVersion": 19,
   "style": "dark",
   "tags": [],
   "templating": {
@@ -2365,8 +2098,11 @@
       {
         "allValue": null,
         "current": {
-          "text": "All",
-          "value": "$__all"
+          "tags": [],
+          "text": "10.194.8.201:9000",
+          "value": [
+            "10.194.8.201:9000"
+          ]
         },
         "datasource": "Prometheus",
         "definition": "label_values({__name__=~\"curve_client.*\", instance=~\".*:90.*\"}, instance)",
@@ -2390,8 +2126,11 @@
       {
         "allValue": null,
         "current": {
-          "text": "All",
-          "value": "$__all"
+          "tags": [],
+          "text": "cinder_volume_00aa7b34_685c_4bcf_b797_0805939187e6",
+          "value": [
+            "cinder_volume_00aa7b34_685c_4bcf_b797_0805939187e6"
+          ]
         },
         "datasource": "Prometheus",
         "definition": "{__name__=~\"curve_client.*write_qps\", instance=~\"$client\"}",
@@ -2415,7 +2154,7 @@
     ]
   },
   "time": {
-    "from": "now-30m",
+    "from": "now-1m",
     "to": "now"
   },
   "timepicker": {
@@ -2446,6 +2185,5 @@
   "timezone": "",
   "title": "Client",
   "uid": "DCy23HnWk",
-  "version": 5
-}
+  "version": 17
 }

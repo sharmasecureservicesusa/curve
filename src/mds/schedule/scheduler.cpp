@@ -31,6 +31,7 @@
 namespace curve {
 namespace mds {
 namespace schedule {
+// for test use, need a default implementation
 int Scheduler::Schedule() {
     return 0;
 }
@@ -115,7 +116,7 @@ ChunkServerIdType Scheduler::SelectBestPlacementChunkServer(
                    << " invalid";
         return UNINTIALIZE_ID;
     }
-    if (excludeZones.size() >= standardZoneNum) {
+    if (static_cast<int>(excludeZones.size()) >= standardZoneNum) {
         excludeZones.clear();
     }
 
@@ -140,12 +141,11 @@ ChunkServerIdType Scheduler::SelectBestPlacementChunkServer(
         }
 
         // exclude the chunkserver exceeding the concurrent limit
-        if (opController_->ChunkServerExceed(cs.info.id)) {
+        if (opController_->Exceed(cs.info.id)) {
             continue;
         }
 
         // calculate the influence on scatter-width of other replicas
-        std::map<ChunkServerIdType, std::pair<int, int>> out;
         int source = UNINTIALIZE_ID;
         int target = cs.info.id;
         int affected = 0;
@@ -209,7 +209,7 @@ ChunkServerIdType Scheduler::SelectRedundantReplicaToRemove(
                    " replicaNum must >=0, please check";
         return UNINTIALIZE_ID;
     }
-    if (copySetInfo.peers.size() <= standardReplicaNum) {
+    if (static_cast<int>(copySetInfo.peers.size()) <= standardReplicaNum) {
         LOG(ERROR) << "topoAdapter cannot select redundent replica for "
                    << copySetInfo.CopySetInfoStr() << ", beacuse replicaNum "
                    << copySetInfo.peers.size()
@@ -241,7 +241,7 @@ ChunkServerIdType Scheduler::SelectRedundantReplicaToRemove(
 
     // 1. alarm if the zone number is lass than the standard
     // TODO(lixiaocui): adjust by adding or deleting replica in this case
-    if (zoneList.size() < standardZoneNum) {
+    if (static_cast<int>(zoneList.size()) < standardZoneNum) {
         LOG(ERROR) << "topoAdapter find " << copySetInfo.CopySetInfoStr()
                    << " replicas distribute in "
                    << zoneList.size() << " zones, less than standard zoneNum "
@@ -256,14 +256,15 @@ ChunkServerIdType Scheduler::SelectRedundantReplicaToRemove(
     // the one to remove should be selected from BCDE
     // 2.2 greater
     // any chunkserver to remove will satisfy the requirement, thus we first
-    // consider the one not online, then consider the scatter-width
+    // consider the one not online, then the one is pendding ,
+    // then consider the scatter-width
     // for example, if the replicas are:
     // A(zone1) B(zone2) C(zone3) D(zone4) E(zone4)
     // we can remove anyone of it
     std::vector<ChunkServerIdType> candidateChunkServer;
     for (auto item : zoneList) {
         if (item.second.size() == 1) {
-            if (zoneList.size() == standardZoneNum) {
+            if (static_cast<int>(zoneList.size()) == standardZoneNum) {
                 continue;
             }
         }
@@ -273,7 +274,7 @@ ChunkServerIdType Scheduler::SelectRedundantReplicaToRemove(
         }
     }
 
-    // consider offline chunkservers first
+    // consider offline or pendding chunkservers first
     for (auto cs : candidateChunkServer) {
         ChunkServerInfo csInfo;
         if (!topo_->GetChunkServerInfo(cs, &csInfo)) {
@@ -283,15 +284,22 @@ ChunkServerIdType Scheduler::SelectRedundantReplicaToRemove(
             return UNINTIALIZE_ID;
         }
 
-        // chunkserver is not offline
+        // chunkserver is offline
         if (csInfo.IsOffline()) {
             LOG(WARNING) << "scheduler choose to remove offline chunkServer "
                          << cs << " from " << copySetInfo.CopySetInfoStr();
             return cs;
         }
+
+        // chunkserver is pendding
+        if (csInfo.IsPendding()) {
+            LOG(WARNING) << "scheduler choose to remove pendding chunkServer "
+                         << cs << " from " << copySetInfo.CopySetInfoStr();
+            return cs;
+        }
     }
 
-    // if all chunkserver are online, select according to the impact on scatter-width //NOLINT
+    // if all chunkserver are online and not pendding, select according to the impact on scatter-width //NOLINT
     // first rank chunkser by the number of copyset on it
     std::map<ChunkServerIdType, std::vector<CopySetInfo>> distribute;
     std::vector<std::pair<ChunkServerIdType, std::vector<CopySetInfo>>> desc;

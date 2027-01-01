@@ -68,17 +68,6 @@ CopySetInfo::~CopySetInfo() {
     }
 }
 
-CopySetInfo::CopySetInfo(const CopySetInfo &in) {
-    this->id.first = in.id.first;
-    this->id.second = in.id.second;
-    this->epoch = in.epoch;
-    this->leader = in.leader;
-    this->peers = in.peers;
-    this->candidatePeerInfo = in.candidatePeerInfo;
-    this->configChangeInfo = in.configChangeInfo;
-    this->statisticsInfo = in.statisticsInfo;
-}
-
 bool CopySetInfo::ContainPeer(ChunkServerIdType id) const {
     for (auto peerId : peers) {
         if (id == peerId.id) {
@@ -159,6 +148,11 @@ TopoAdapterImpl::TopoAdapterImpl(
 
 std::vector<PoolIdType> TopoAdapterImpl::GetLogicalpools() {
     return topo_->GetLogicalPoolInCluster();
+}
+
+bool TopoAdapterImpl::GetLogicalPool(
+    PoolIdType id, ::curve::mds::topology::LogicalPool* lpool) {
+    return topo_->GetLogicalPool(id, lpool);
 }
 
 bool TopoAdapterImpl::GetCopySetInfo(const CopySetKey &id, CopySetInfo *info) {
@@ -314,7 +308,8 @@ bool TopoAdapterImpl::GetPeerInfo(ChunkServerIdType id, PeerInfo *peerInfo) {
     ::curve::mds::topology::ChunkServer cs;
     ::curve::mds::topology::Server server;
 
-    bool canGetChunkServer, canGetServer;
+    bool canGetChunkServer = false;
+    bool canGetServer = false;
     if ((canGetChunkServer = topo_->GetChunkServer(id, &cs)) &&
         (canGetServer = topo_->GetServer(cs.GetServerId(), &server))) {
         *peerInfo = PeerInfo(
@@ -338,6 +333,8 @@ bool TopoAdapterImpl::CopySetFromTopoToSchedule(
     out->id.second = origin.GetId();
     out->epoch = origin.GetEpoch();
     out->leader = origin.GetLeader();
+    out->scaning = origin.GetScaning();
+    out->lastScanSec = origin.GetLastScanSec();
 
     for (auto id : origin.GetCopySetMembers()) {
         PeerInfo peerInfo;

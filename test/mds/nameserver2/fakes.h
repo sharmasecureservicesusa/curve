@@ -41,6 +41,7 @@ using ::curve::common::SNAPSHOTFILEINFOKEYPREFIX;
 
 const uint64_t FACK_INODE_INITIALIZE = 0;
 const uint64_t FACK_CHUNKID_INITIALIZE = 0;
+const uint64_t FACK_FILE_INTTIALIZE = 10737418240;
 
 namespace curve {
 namespace mds {
@@ -78,7 +79,9 @@ class FackTopologyChunkAllocator: public TopologyChunkAllocator {
     FackTopologyChunkAllocator() {}
 
     bool AllocateChunkRandomInSingleLogicalPool(
-            FileType fileType, uint32_t chunkNumer,
+            FileType fileType,
+            const std::string& pstName,
+            uint32_t chunkNumer,
             ChunkSizeType chunkSize,
             std::vector<CopysetIdInfo> *infos) override {
         for (uint32_t i = 0; i != chunkNumer; i++) {
@@ -88,8 +91,8 @@ class FackTopologyChunkAllocator: public TopologyChunkAllocator {
         return true;
     }
     bool AllocateChunkRoundRobinInSingleLogicalPool(
-            FileType fileType, uint32_t chunkNumer,
-            ChunkSizeType chunkSize,
+            FileType fileType, const std::string& pstName,
+            uint32_t chunkNumer, ChunkSizeType chunkSize,
             std::vector<CopysetIdInfo> *infos) override {
         for (uint32_t i = 0; i != chunkNumer; i++) {
             CopysetIdInfo copysetIdInfo{0, i};
@@ -97,15 +100,46 @@ class FackTopologyChunkAllocator: public TopologyChunkAllocator {
         }
         return true;
     }
+
+    void GetRemainingSpaceInLogicalPool(
+        const std::vector<PoolIdType>& logicalPools,
+        std::map<PoolIdType, double>* enoughSpacePools,
+        const std::string& pstName) override {
+            for (auto i = logicalPools.begin(); i != logicalPools.end(); i++) {
+                enoughSpacePools->insert(std::pair<PoolIdType,
+                    double>(*i, 10*FACK_FILE_INTTIALIZE));
+            }
+        }
+    void UpdateChunkFilePoolAllocConfig(bool useChunkFilepool_,
+            bool  useChunkFilePoolAsWalPool_,
+            uint32_t useChunkFilePoolAsWalPoolReserve_) {}
 };
 
 class FakeNameServerStorage : public NameServerStorage {
  public:
     StoreStatus PutFile(const FileInfo & fileInfo) override {
         std::lock_guard<std::mutex> guard(lock_);
-        std::string storeKey = NameSpaceStorageCodec::EncodeFileStoreKey(
-                                                        fileInfo.parentid(),
-                                                        fileInfo.filename());
+
+        std::string storeKey;
+        auto filetype = fileInfo.filetype();
+        auto id = fileInfo.parentid();
+        auto filename = fileInfo.filename();
+
+        switch (filetype) {
+        case FileType::INODE_PAGEFILE:
+        case FileType::INODE_DIRECTORY:
+            storeKey = NameSpaceStorageCodec::EncodeFileStoreKey(id, filename);
+            break;
+        case FileType::INODE_SNAPSHOT_PAGEFILE:
+            storeKey = NameSpaceStorageCodec::EncodeSnapShotFileStoreKey(
+                id, filename);
+            break;
+        default:
+            LOG(ERROR) << "filetype: " << filetype
+                       << " of " << filename << " not exist";
+            return StoreStatus::InternalError;
+        }
+
         auto iter = memKvMap_.find(storeKey);
         if (iter != memKvMap_.end()) {
             memKvMap_.erase(iter);
@@ -408,6 +442,55 @@ class FakeNameServerStorage : public NameServerStorage {
                 }
             }
         }
+        return StoreStatus::OK;
+    }
+
+    StoreStatus DiscardSegment(const FileInfo& fileInfo,
+                               const PageFileSegment& segment) override {
+        std::lock_guard<std::mutex> guard(lock_);
+        std::string segmentKey = NameSpaceStorageCodec::EncodeSegmentStoreKey(
+            fileInfo.id(), segment.startoffset());
+        std::string cleanSegmentKey =
+            NameSpaceStorageCodec::EncodeDiscardSegmentStoreKey(
+                fileInfo.id(), segment.startoffset());
+
+        std::string encodeSegment;
+        if (!NameSpaceStorageCodec::EncodeSegment(segment, &encodeSegment)) {
+            return StoreStatus::InternalError;
+        }
+
+        std::string encodeDiscardSegment;
+        DiscardSegmentInfo discardInfo;
+        discardInfo.set_allocated_fileinfo(new FileInfo(fileInfo));
+        discardInfo.set_allocated_pagefilesegment(new PageFileSegment(segment));
+        if (!NameSpaceStorageCodec::EncodeDiscardSegment(
+                discardInfo, &encodeDiscardSegment)) {
+            return StoreStatus::InternalError;
+        }
+
+        if (memKvMap_.count(segmentKey) == 0) {
+            return StoreStatus::KeyNotExist;
+        }
+
+        memKvMap_.erase(segmentKey);
+        memKvMap_.emplace(cleanSegmentKey, encodeDiscardSegment);
+
+        return StoreStatus::OK;
+    }
+
+    StoreStatus CleanDiscardSegment(uint64_t size, const std::string& key,
+                                    int64_t* revision) override {
+        std::lock_guard<std::mutex> guard(lock_);
+        if (memKvMap_.count(key) == 0) {
+            return StoreStatus::KeyNotExist;
+        }
+
+        memKvMap_.erase(key);
+        return StoreStatus::OK;
+    }
+
+    StoreStatus ListDiscardSegment(
+        std::map<std::string, DiscardSegmentInfo>* out) override {
         return StoreStatus::OK;
     }
 

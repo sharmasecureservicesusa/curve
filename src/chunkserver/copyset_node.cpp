@@ -32,17 +32,27 @@
 #include <memory>
 #include <algorithm>
 #include <cassert>
+#include <future>
+#include <deque>
+#include <set>
+#include <chrono>
+#include <condition_variable>
 
 #include "src/chunkserver/raftsnapshot/curve_filesystem_adaptor.h"
 #include "src/chunkserver/chunk_closure.h"
 #include "src/chunkserver/op_request.h"
+#include "src/common/concurrent/task_thread_pool.h"
 #include "src/fs/fs_common.h"
 #include "src/chunkserver/copyset_node_manager.h"
 #include "src/chunkserver/datastore/define.h"
 #include "src/chunkserver/datastore/datastore_file_helper.h"
-#include "src/chunkserver/uri_paser.h"
+#include "src/common/uri_parser.h"
 #include "src/common/crc32.h"
 #include "src/common/fs_util.h"
+
+namespace braft {
+DECLARE_bool(raft_enable_leader_lease);
+}  // namespace braft
 
 namespace curve {
 namespace chunkserver {
@@ -50,6 +60,10 @@ namespace chunkserver {
 using curve::fs::FileSystemInfo;
 
 const char *kCurveConfEpochFilename = "conf.epoch";
+
+uint32_t CopysetNode::syncTriggerSeconds_ = 25;
+std::shared_ptr<common::TaskThreadPool<>>
+    CopysetNode::copysetSyncPool_ = nullptr;
 
 CopysetNode::CopysetNode(const LogicPoolID &logicPoolId,
                          const CopysetID &copysetId,
@@ -65,7 +79,13 @@ CopysetNode::CopysetNode(const LogicPoolID &logicPoolId,
     chunkDataRpath_(),
     appliedIndex_(0),
     leaderTerm_(-1),
-    configChange_(std::make_shared<ConfigurationChange>()) {
+    configChange_(std::make_shared<ConfigurationChange>()),
+    lastSnapshotIndex_(0),
+    scaning_(false),
+    lastScanSec_(0),
+    enableOdsyncWhenOpenChunkFile_(false),
+    isSyncing_(false),
+    checkSyncingIntervalMs_(500) {
 }
 
 CopysetNode::~CopysetNode() {
@@ -85,8 +105,8 @@ CopysetNode::~CopysetNode() {
 int CopysetNode::Init(const CopysetNodeOptions &options) {
     std::string groupId = GroupId();
 
-    std::string protocol = UriParser::ParseUri(options.chunkDataUri,
-                                                &copysetDirPath_);
+    std::string protocol = curve::common::UriParser::ParseUri(
+        options.chunkDataUri, &copysetDirPath_);
     if (protocol.empty()) {
         // TODO(wudemiao): 增加必要的错误码并返回
         LOG(ERROR) << "not support chunk data uri's protocol"
@@ -110,8 +130,11 @@ int CopysetNode::Init(const CopysetNodeOptions &options) {
     DataStoreOptions dsOptions;
     dsOptions.baseDir = chunkDataApath_;
     dsOptions.chunkSize = options.maxChunkSize;
-    dsOptions.pageSize = options.pageSize;
+    dsOptions.metaPageSize = options.metaPageSize;
+    dsOptions.blockSize = options.blockSize;
     dsOptions.locationLimit = options.locationLimit;
+    dsOptions.enableOdsyncWhenOpenChunkFile =
+        options.enableOdsyncWhenOpenChunkFile;
     dataStore_ = std::make_shared<CSDataStore>(options.localFileSystem,
                                                options.chunkFilePool,
                                                dsOptions);
@@ -122,8 +145,23 @@ int CopysetNode::Init(const CopysetNodeOptions &options) {
                    << "Copyset: " << GroupIdString();
         return -1;
     }
+    enableOdsyncWhenOpenChunkFile_ = options.enableOdsyncWhenOpenChunkFile;
+    if (!enableOdsyncWhenOpenChunkFile_) {
+        syncThread_.Init(this);
+        dataStore_->SetCacheCondPtr(syncThread_.cond_);
+        dataStore_->SetCacheLimits(options.syncChunkLimit,
+            options.syncThreshold);
+        LOG(INFO) << "init sync thread success limit = "
+                  << options.syncChunkLimit <<
+                  "syncthreshold = " << options.syncThreshold;
+    }
 
     recyclerUri_ = options.recyclerUri;
+
+    // init braft lease
+    if (options.enbaleLeaseRead) {
+        braft::FLAGS_raft_enable_leader_lease = true;
+    }
 
     // initialize raft node options corresponding to the copy set node
     InitRaftNodeOptions(options);
@@ -139,6 +177,7 @@ int CopysetNode::Init(const CopysetNodeOptions &options) {
     peerId_ = PeerId(addr, 0);
     raftNode_ = std::make_shared<RaftNode>(groupId, peerId_);
     concurrentapply_ = options.concurrentapply;
+
 
     /*
      * 初始化copyset性能metrics
@@ -168,6 +207,8 @@ int CopysetNode::Init(const CopysetNodeOptions &options) {
     // without using global variables.
     StoreOptForCurveSegmentLogStorage(lsOptions);
 
+    checkSyncingIntervalMs_ = options.checkSyncingIntervalMs;
+
     return 0;
 }
 
@@ -178,12 +219,23 @@ int CopysetNode::Run() {
                    << "Copyset: " << GroupIdString();
         return -1;
     }
+
+    if (!enableOdsyncWhenOpenChunkFile_) {
+        syncThread_.Run();
+    }
+
     LOG(INFO) << "Run copyset success."
               << "Copyset: " << GroupIdString();
     return 0;
 }
 
 void CopysetNode::Fini() {
+    if (!enableOdsyncWhenOpenChunkFile_) {
+        syncThread_.Stop();
+    }
+
+    WaitSnapshotDone();
+
     if (nullptr != raftNode_) {
         // 关闭所有关于此raft node的服务
         raftNode_->shutdown(nullptr);
@@ -250,13 +302,10 @@ void CopysetNode::on_apply(::braft::Iterator &iter) {
                 *chunkClosure = dynamic_cast<ChunkClosure *>(iter.done());
             CHECK(nullptr != chunkClosure)
                 << "ChunkClosure dynamic cast failed";
-            std::shared_ptr<ChunkOpRequest> opRequest = chunkClosure->request_;
-            auto task = std::bind(&ChunkOpRequest::OnApply,
-                                  opRequest,
-                                  iter.index(),
-                                  doneGuard.release());
-            concurrentapply_->Push(
-                opRequest->ChunkId(), opRequest->OpType(), task);
+            std::shared_ptr<ChunkOpRequest>& opRequest = chunkClosure->request_;
+            concurrentapply_->Push(opRequest->ChunkId(), ChunkOpRequest::Schedule(opRequest->OpType()),  // NOLINT
+                                   &ChunkOpRequest::OnApply, opRequest,
+                                   iter.index(), doneGuard.release());
         } else {
             // 获取log entry
             butil::IOBuf log = iter.data();
@@ -268,14 +317,12 @@ void CopysetNode::on_apply(::braft::Iterator &iter) {
              */
             ChunkRequest request;
             butil::IOBuf data;
-            auto opReq = ChunkOpRequest::Decode(log, &request, &data);
+            auto opReq = ChunkOpRequest::Decode(log, &request, &data,
+                                                iter.index(), GetLeaderId());
             auto chunkId = request.chunkid();
-            auto task = std::bind(&ChunkOpRequest::OnApplyFromLog,
-                                  opReq,
-                                  dataStore_,
-                                  std::move(request),
-                                  data);
-            concurrentapply_->Push(chunkId, request.optype(), task);
+            concurrentapply_->Push(chunkId, ChunkOpRequest::Schedule(request.optype()),  // NOLINT
+                                   &ChunkOpRequest::OnApplyFromLog, opReq,
+                                   dataStore_, std::move(request), data);
         }
     }
 }
@@ -286,12 +333,30 @@ void CopysetNode::on_shutdown() {
 
 void CopysetNode::on_snapshot_save(::braft::SnapshotWriter *writer,
                                    ::braft::Closure *done) {
+    snapshotFuture_ =
+        std::async(std::launch::async,
+            &CopysetNode::save_snapshot_background, this, writer, done);
+}
+
+void CopysetNode::WaitSnapshotDone() {
+    // wait async snapshot done
+    if (snapshotFuture_.valid()) {
+        snapshotFuture_.wait();
+    }
+}
+
+void CopysetNode::save_snapshot_background(::braft::SnapshotWriter *writer,
+                                   ::braft::Closure *done) {
     brpc::ClosureGuard doneGuard(done);
 
     /**
      * 1.flush I/O to disk，确保数据都落盘
      */
     concurrentapply_->Flush();
+
+    if (!enableOdsyncWhenOpenChunkFile_) {
+        ForceSyncAllChunks();
+    }
 
     /**
      * 2.保存配置版本: conf.epoch，注意conf.epoch是存放在data目录下
@@ -436,20 +501,43 @@ int CopysetNode::on_snapshot_load(::braft::SnapshotReader *reader) {
             conf_.add_peer(meta.peers(i));
         }
     }
+
+    LOG(INFO) << "update lastSnapshotIndex_ from " << lastSnapshotIndex_;
     lastSnapshotIndex_ = meta.last_included_index();
+    LOG(INFO) << "to lastSnapshotIndex_: " << lastSnapshotIndex_;
     return 0;
 }
 
 void CopysetNode::on_leader_start(int64_t term) {
-    leaderTerm_.store(term, std::memory_order_release);
+    /*
+     * Invoke order in on_leader_start: 
+     *   1. flush concurrent apply queue.
+     *   2. set term in states machine.
+     *
+     * Why is this order?
+     *   If we want to invoke local read (lease read)
+     *   in the leader state machine,
+     *   states machine which raft leader node located must be newest.
+     *   However, some tasks will accumulate in concurrent apply queue,
+     *   so we must flush it before we enable local read.
+     *
+     * Connotation of order:
+     *   If we set `leaderTerm_` in `on_leader_start`,
+     *   it means that we will enable local read in current node.
+     *
+     * Corner case can reference by following pr:
+     *   https://github.com/opencurve/curve/pull/2448
+     */
     ChunkServerMetric::GetInstance()->IncreaseLeaderCount();
     concurrentapply_->Flush();
+    leaderTerm_.store(term, std::memory_order_release);
     LOG(INFO) << "Copyset: " << GroupIdString()
               << ", peer id: " << peerId_.to_string()
               << " become leader, term is: " << leaderTerm_;
 }
 
 void CopysetNode::on_leader_stop(const butil::Status &status) {
+    (void)status;
     leaderTerm_.store(-1, std::memory_order_release);
     ChunkServerMetric::GetInstance()->DecreaseLeaderCount();
     LOG(INFO) << "Copyset: " << GroupIdString()
@@ -467,6 +555,8 @@ void CopysetNode::on_configuration_committed(const Configuration& conf,
     // This function is also called when loading snapshot.
     // Loading snapshot should not increase epoch. When loading
     // snapshot, the index is equal with lastSnapshotIndex_.
+    LOG(INFO) << "index: " << index
+        << ", lastSnapshotIndex_: " << lastSnapshotIndex_;
     if (index != lastSnapshotIndex_) {
         std::unique_lock<std::mutex> lock_guard(confLock_);
         conf_ = conf;
@@ -497,6 +587,26 @@ LogicPoolID CopysetNode::GetLogicPoolId() const {
 
 CopysetID CopysetNode::GetCopysetId() const {
     return copysetId_;
+}
+
+void CopysetNode::SetScan(bool scan) {
+    scaning_ = scan;
+}
+
+bool CopysetNode::GetScan() const {
+    return scaning_;
+}
+
+void CopysetNode::SetLastScan(uint64_t time) {
+    lastScanSec_ = time;
+}
+
+uint64_t CopysetNode::GetLastScan() const {
+    return lastScanSec_;
+}
+
+std::vector<ScanMap>& CopysetNode::GetFailedScanMap() {
+    return failedScanMaps_;
 }
 
 std::string CopysetNode::GetCopysetDir() const {
@@ -576,6 +686,29 @@ bool CopysetNode::IsLeaderTerm() const {
     if (0 < leaderTerm_.load(std::memory_order_acquire))
         return true;
     return false;
+}
+
+bool CopysetNode::IsLeaseLeader(const braft::LeaderLeaseStatus &lease_status) const {  // NOLINT
+    /*
+     * Why not use lease_status.state==LEASE_VALID directly to judge?
+     *
+     * Because of the existence of concurrent apply queue,
+     * maybe there are some read/write requests in apply queue,
+     * so the FSM is not up-to-date.
+     * If we local read from this FSM,
+     * we will meet some stale read problems.
+     *
+     * According to aforementioned reasons,
+     * we judge leader lease when FSM had invoke on_leader_start,
+     * and flush the concurrent apply queue.
+     */
+    auto term = leaderTerm_.load(std::memory_order_acquire);
+    // if term == lease_status.term, the lease status must be LEASE_VALID
+    return term > 0 && term == lease_status.term;
+}
+
+bool CopysetNode::IsLeaseExpired(const braft::LeaderLeaseStatus &lease_status) const {  // NOLINT
+    return lease_status.state == braft::LEASE_EXPIRED;
 }
 
 PeerId CopysetNode::GetLeaderId() const {
@@ -845,6 +978,10 @@ void CopysetNode::GetStatus(NodeStatus *status) {
     raftNode_->get_status(status);
 }
 
+void CopysetNode::GetLeaderLeaseStatus(braft::LeaderLeaseStatus *status) {
+    raftNode_->get_leader_lease_status(status);
+}
+
 bool CopysetNode::GetLeaderStatus(NodeStatus *leaderStaus) {
     NodeStatus status;
     GetStatus(&status);
@@ -907,6 +1044,75 @@ bool CopysetNode::GetLeaderStatus(NodeStatus *leaderStaus) {
     leaderStaus->last_index = response.lastindex();
     leaderStaus->disk_index = response.diskindex();
     return true;
+}
+
+void CopysetNode::HandleSyncTimerOut() {
+    if (isSyncing_.exchange(true)) {
+        return;
+    }
+    SyncAllChunks();
+    isSyncing_ = false;
+}
+
+void CopysetNode::ForceSyncAllChunks() {
+    while (isSyncing_.exchange(true)) {
+        std::this_thread::sleep_for(
+            std::chrono::milliseconds(checkSyncingIntervalMs_));
+    }
+    SyncAllChunks();
+    isSyncing_ = false;
+}
+
+void CopysetNode::SyncAllChunks() {
+    std::deque<ChunkID> temp;
+    {
+        curve::common::LockGuard lg(chunkIdsLock_);
+        temp.swap(chunkIdsToSync_);
+    }
+    std::set<ChunkID> chunkIds;
+    for (auto chunkId : temp) {
+        chunkIds.insert(chunkId);
+    }
+    for (ChunkID chunk : chunkIds) {
+        copysetSyncPool_->Enqueue([=]() {
+            CSErrorCode r = dataStore_->SyncChunk(chunk);
+            if (r != CSErrorCode::Success) {
+                LOG(FATAL) << "Sync Chunk failed in Copyset: "
+                       << GroupIdString()
+                       << ", chunkid: " << chunk
+                       << " data store return: " << r;
+            }
+        });
+    }
+}
+
+void SyncChunkThread::Init(CopysetNode* node) {
+    running_ = true;
+    node_ = node;
+    cond_ = std::make_shared<std::condition_variable>();
+}
+
+void SyncChunkThread::Run() {
+    syncThread_ = std::thread([this](){
+        while (running_) {
+            std::unique_lock<std::mutex> lock(mtx_);
+            cond_->wait_for(lock,
+                std::chrono::seconds(CopysetNode::syncTriggerSeconds_));
+            node_->SyncAllChunks();
+        }
+    });
+}
+
+void SyncChunkThread::Stop() {
+    running_ = false;
+    if (syncThread_.joinable()) {
+        cond_->notify_one();
+        syncThread_.join();
+    }
+}
+
+SyncChunkThread::~SyncChunkThread() {
+    Stop();
 }
 
 }  // namespace chunkserver

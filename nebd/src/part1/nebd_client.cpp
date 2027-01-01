@@ -57,6 +57,13 @@ NebdClient &nebdClient = NebdClient::GetInstance();
 
 constexpr int32_t kBufSize = 128;
 
+ProtoOpenFlags ConverToProtoOpenFlags(const NebdOpenFlags* flags) {
+    ProtoOpenFlags protoFlags;
+    protoFlags.set_exclusive(flags->exclusive);
+
+    return protoFlags;
+}
+
 int NebdClient::Init(const char* confpath) {
     nebd::common::Configuration conf;
     conf.SetConfigPath(confpath);
@@ -131,7 +138,7 @@ void NebdClient::Uninit() {
     google::ShutdownGoogleLogging();
 }
 
-int NebdClient::Open(const char* filename) {
+int NebdClient::Open(const char* filename, const NebdOpenFlags* flags) {
     // 加文件锁
     std::string fileLockName =
         option_.fileLockPath + "/" + ReplaceSlash(filename);
@@ -151,6 +158,12 @@ int NebdClient::Open(const char* filename) {
         OpenFileResponse response;
 
         request.set_filename(filename);
+
+        if (flags != nullptr) {
+            auto* p = request.mutable_flags();
+            *p = ConverToProtoOpenFlags(flags);
+        }
+
         stub.OpenFile(cntl, &request, &response, nullptr);
 
         *rpcFailed = cntl->Failed();
@@ -230,6 +243,7 @@ int NebdClient::Extend(int fd, int64_t newsize) {
     auto task = [&](brpc::Controller* cntl,
                     brpc::Channel* channel,
                     bool* rpcFailed) -> int64_t {
+        (void)channel;
         nebd::client::NebdFileService_Stub stub(&channel_);
         nebd::client::ResizeRequest request;
         nebd::client::ResizeResponse response;
@@ -281,7 +295,7 @@ int64_t NebdClient::GetFileSize(int fd) {
 
         *rpcFailed = cntl->Failed();
         if (*rpcFailed) {
-            LOG(WARNING) << "GetFileSize faield, error = "
+            LOG(WARNING) << "GetFileSize failed, error = "
                          << cntl->ErrorText()
                          << ", log id = " << cntl->log_id();
             return -1;
@@ -302,6 +316,44 @@ int64_t NebdClient::GetFileSize(int fd) {
     int64_t ret = ExecuteSyncRpc(task);
     if (ret < 0) {
         LOG(ERROR) << "GetFileSize failed, fd = " << fd;
+    }
+    return ret;
+}
+
+int64_t NebdClient::GetBlockSize(int fd) {
+    auto task = [&](brpc::Controller* cntl, brpc::Channel* channel,
+                    bool* rpcFailed) -> int64_t {
+        nebd::client::NebdFileService_Stub stub(channel);
+        nebd::client::GetInfoRequest request;
+        nebd::client::GetInfoResponse response;
+
+        request.set_fd(fd);
+        stub.GetInfo(cntl, &request, &response, nullptr);
+
+        *rpcFailed = cntl->Failed();
+        if (*rpcFailed) {
+            LOG(WARNING) << "GetBlockSize failed, error = " << cntl->ErrorText()
+                         << ", log id = " << cntl->log_id();
+            return -1;
+        } else {
+            if (response.retcode() != nebd::client::RetCode::kOK) {
+                LOG(ERROR) << "GetBlockSize failed, "
+                           << "retcode = " << response.retcode()
+                           << ",  retmsg = " << response.retmsg()
+                           << ", fd = " << fd
+                           << ", log id = " << cntl->log_id();
+                return -1;
+            } else {
+                return response.info().has_blocksize()
+                           ? response.info().blocksize()
+                           : kDefaultBlockSize;
+            }
+        }
+    };
+
+    int64_t ret = ExecuteSyncRpc(task);
+    if (ret < 0) {
+        LOG(ERROR) << "GetBlockSize failed, fd = " << fd;
     }
     return ret;
 }
@@ -346,7 +398,9 @@ int NebdClient::AioRead(int fd, NebdClientAioContext* aioctx) {
     return 0;
 }
 
-static void EmptyDeleter(void* m) {}
+static void EmptyDeleter(void* m) {
+    (void)m;
+}
 
 int NebdClient::AioWrite(int fd, NebdClientAioContext* aioctx) {
     auto task = [this, fd, aioctx]() {
@@ -609,6 +663,7 @@ void NebdClient::InitLogger(const LogOption& logOption) {
 
 int NebdClient::ExecAsyncRpcTask(void* meta,
                                  bthread::TaskIterator<AsyncRpcTask>& iter) {  // NOLINT
+    (void)meta;
     if (iter.is_queue_stopped()) {
         return 0;
     }

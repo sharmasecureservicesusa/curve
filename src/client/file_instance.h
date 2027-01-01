@@ -38,7 +38,7 @@ namespace client {
 
 class CURVE_CACHELINE_ALIGNMENT FileInstance {
  public:
-    FileInstance();
+    FileInstance() = default;
     ~FileInstance() = default;
 
     /**
@@ -52,32 +52,17 @@ class CURVE_CACHELINE_ALIGNMENT FileInstance {
      * @return: 成功返回true、否则返回false
      */
     bool Initialize(const std::string& filename,
-                    MDSClient* mdsclient,
-                    const UserInfo_t& userinfo,
+                    const std::shared_ptr<MDSClient>& mdsclient,
+                    const UserInfo& userinfo,
+                    const OpenFlags& openflags,
                     const FileServiceOption& fileservicopt,
                     bool readonly = false);
     /**
      * 打开文件
-     * @param: filename为文件名
-     * @param: userinfo为user信息
      * @return: 成功返回LIBCURVE_ERROR::OK,否则LIBCURVE_ERROR::FAILED
      */
-    int Open(const std::string& filename,
-             const UserInfo& userinfo,
-             std::string* sessionId = nullptr);
+    int Open(std::string* sessionId = nullptr);
 
-    /**
-     * 重新打开文件
-     * @param filename为文件名
-     * @param sessionId为上次打开文件时返回的sessionid
-     * @param userInfo为user信息
-     * @param[out] newSessionId为ReOpen成功时返回的新sessionid
-     * @return 成功返回LIBCURVE_ERROR::OK, 否则LIBCURVE_ERROR::FAILED
-     */
-    int ReOpen(const std::string& filenam,
-               const std::string& sessionId,
-               const UserInfo& userInfo,
-               std::string* newSessionId);
     /**
      * 同步模式读
      * @param: buf为当前待读取的缓冲区
@@ -109,6 +94,21 @@ class CURVE_CACHELINE_ALIGNMENT FileInstance {
      */
     int AioWrite(CurveAioContext* aioctx, UserDataType dataType);
 
+    /**
+     * @param offset discard offset
+     * @param length discard length
+     * @return On success, returns 0.
+     *         On error, returns a negative value.
+     */
+    int Discard(off_t offset, size_t length);
+
+    /**
+     * @brief Asynchronous discard operation
+     * @param aioctx async request context
+     * @return 0 means success, otherwise it means failure
+     */
+    int AioDiscard(CurveAioContext* aioctx);
+
     int Close();
 
     void UnInitialize();
@@ -124,7 +124,12 @@ class CURVE_CACHELINE_ALIGNMENT FileInstance {
         return leaseExecutor_.get();
     }
 
-    int GetFileInfo(const std::string& filename, FInfo_t* fi);
+    int GetFileInfo(const std::string& filename,
+        FInfo_t* fi, FileEpoch_t *fEpoch);
+
+    void UpdateFileEpoch(const FileEpoch_t &fEpoch) {
+        iomanager4file_.UpdateFileEpoch(fEpoch);
+    }
 
     /**
      * @brief 获取当前instance对应的文件信息
@@ -137,25 +142,31 @@ class CURVE_CACHELINE_ALIGNMENT FileInstance {
 
     static FileInstance* NewInitedFileInstance(
         const FileServiceOption& fileServiceOption,
-        MDSClient* mdsClient,
+        const std::shared_ptr<MDSClient>& mdsclient,
         const std::string& filename,
         const UserInfo& userInfo,
+        const OpenFlags& openflags,
         bool readonly);
 
-    static FileInstance* Open4Readonly(const FileServiceOption& opt,
-                                       MDSClient* mdsclient,
-                                       const std::string& filename,
-                                       const UserInfo& userInfo);
+    static FileInstance* Open4Readonly(
+        const FileServiceOption& opt,
+        const std::shared_ptr<MDSClient>& mdsclient,
+        const std::string& filename,
+        const UserInfo& userInfo,
+        const OpenFlags& openflags = DefaultReadonlyOpenFlags());
+
+ private:
+    void StopLease();
 
  private:
     // 保存当前file的文件信息
-    FInfo_t                 finfo_;
+    FInfo finfo_;
 
     // 当前FileInstance的初始化配置信息
     FileServiceOption       fileopt_;
 
     // MDSClient是FileInstance与mds通信的唯一出口
-    MDSClient*              mdsclient_;
+    std::shared_ptr<MDSClient> mdsclient_;
 
     // 每个文件都持有与MDS通信的lease，LeaseExecutor是续约执行者
     std::unique_ptr<LeaseExecutor> leaseExecutor_;
@@ -164,8 +175,14 @@ class CURVE_CACHELINE_ALIGNMENT FileInstance {
     IOManager4File          iomanager4file_;
 
     // 是否为只读方式
-    bool                   readonly_;
+    bool                   readonly_ = false;
+
+    // offset and length must align with `blocksize_`
+    // 4096 for backward compatibility
+    size_t blocksize_ = 4096;
 };
+
+bool CheckAlign(off_t off, size_t length, size_t blocksize);
 
 }   // namespace client
 }   // namespace curve

@@ -10,7 +10,7 @@ import time
 import threading
 import time
 import mythread
-import test_curve_stability_nbd
+#import test_curve_stability_nbd
 import re
 import string
 import types
@@ -102,6 +102,7 @@ def del_rate_limit(dev):
 def inject_cpu_stress(ssh,stress=50):
     cmd = "sudo nohup python cpu_stress.py %d &"%stress
     shell_operator.ssh_background_exec2(ssh,cmd)
+    time.sleep(5)
     cmd = "ps -ef|grep -v grep | grep cpu_stress.py | awk '{print $2}'"
     rs = shell_operator.ssh_exec(ssh,cmd)
     assert rs[1] != [],"up cpu stress fail"
@@ -119,6 +120,7 @@ def del_cpu_stress(ssh):
 def inject_mem_stress(ssh,stress):
     cmd = "sudo nohup /usr/local/stress/memtester/bin/memtester %dG > memtest.log  &"%stress
     shell_operator.ssh_background_exec2(ssh,cmd)
+    time.sleep(5)
     cmd = "ps -ef|grep -v grep | grep memtester | awk '{print $2}'"
     rs = shell_operator.ssh_exec(ssh,cmd)
     assert rs[1] != [],"up memster stress fail"
@@ -238,6 +240,8 @@ def stop_rwio():
     ori_cmd = "sudo supervisorctl stop all"
     rs = shell_operator.ssh_exec(ssh, ori_cmd)
     assert rs[3] == 0,"stop rwio fail,rs is %s"%rs[1]
+    ori_cmd = "ps -ef|grep -v grep | grep randrw | awk '{print $2}'| sudo xargs kill -9"
+    rs = shell_operator.ssh_exec(ssh, ori_cmd)
     ori_cmd = "ps -ef|grep -v grep | grep -w /home/nbs/vdbench50406/profile | awk '{print $2}'| sudo xargs kill -9"
     rs = shell_operator.ssh_exec(ssh, ori_cmd)
     time.sleep(3)
@@ -266,17 +270,39 @@ def run_rwio():
 #    assert rs[3] == 0,"start rwio fail"
     ssh.close()
 
-def write_full_disk(fio_size):
-    ori_cmd = "sudo fio -name=/dev/nbd0 -direct=1 -iodepth=32 -rw=write -ioengine=libaio -bs=1024k -size=%dG -numjobs=1 -time_based"%int(fio_size)
+def init_recover_disk(fio_size):
+    ori_cmd = "sudo fio -name=/dev/nbd2 -direct=1 -iodepth=32 -rw=write -ioengine=libaio -bs=1024k -size=%dG -numjobs=1 -time_based"%int(fio_size)
     ssh = shell_operator.create_ssh_connect(config.client_list[0], 1046, config.abnormal_user)
     rs = shell_operator.ssh_exec(ssh, ori_cmd)
     assert rs[3] == 0,"write fio fail"
+    cmd = "sudo curve-nbd unmap cbd:pool1//recover_test_ >/dev/null 2>&1"
+    rs = shell_operator.ssh_exec(ssh, cmd)
+    assert rs[3] == 0,"unmap recover fail：%s"%rs[2]
+    md5 = test_curve_stability_nbd.get_vol_md5("recover")
+    config.recover_vol_md5 = md5
+    cmd = "curve delete --filename /recover --user test"
+    rs = shell_operator.ssh_exec(ssh, cmd)
+    assert rs[3] == 0,"delete /recover fail：%s"%rs[2]
+
+def recover_disk():
+    cmd = "sudo curve recover --user test --filename /recover"
+    ssh = shell_operator.create_ssh_connect(config.client_list[0], 1046, config.abnormal_user)
+    rs = shell_operator.ssh_exec(ssh, cmd)
+    assert rs[3] == 0,"recover file fail：%s"%rs[2]
+    md5 = test_curve_stability_nbd.get_vol_md5("recover")
+    assert md5 == config.recover_vol_md5,"Data is inconsistent after translation,md5 is %s,recover md5 is %s"%(config.recover_vol_md5,md5)
    
+def get_chunkserver_list():
+    client_host = config.client_list[0]
+    logger.info("|------begin get chunkserver list------|")
+    cmd = "curve_ops_tool chunkserver-list > cs_list"
+    ssh = shell_operator.create_ssh_connect(client_host, 1046, config.abnormal_user)
+    rs = shell_operator.ssh_exec(ssh, cmd)
+
 def get_chunkserver_id(host,cs_id):
     client_host = config.client_list[0]
     logger.info("|------begin get chunkserver %s id %d------|"%(host,cs_id))
-    cmd = "curve_ops_tool chunkserver-list | grep %s |grep -w chunkserver%d"%(host,cs_id)
-    ssh = shell_operator.create_ssh_connect(client_host, 1046, config.abnormal_user)
+    cmd = "cat cs_list | grep %s |grep -w chunkserver%d"%(host,cs_id)
     rs = shell_operator.ssh_exec(ssh, cmd)
     chunkserver_info = "".join(rs[1]).strip().split(',')
     chunkserver_id = re.findall(r"\d+",chunkserver_info[0])
@@ -434,6 +460,10 @@ def map_nbd():
     cmd = "curve create --filename /vdbenchfile --length 10 --user test --stripeUnit %d  --stripeCount %d"%(random.choice(stripeUnit),random.choice(stripeCount))
     rs = shell_operator.ssh_exec(ssh, cmd)
     assert rs[3] == 0,"create /vdbenchfile fail：%s"%rs[2]
+    #test recover recyclebin file
+    cmd = "curve create --filename /recover --length 10 --user test --stripeUnit %d  --stripeCount %d"%(random.choice(stripeUnit),random.choice(stripeCount))
+    rs = shell_operator.ssh_exec(ssh, cmd)
+    assert rs[3] == 0,"create /recover fail：%s"%rs[2]
     time.sleep(3)
     cmd = "sudo curve-nbd map cbd:pool1//fiofile_test_ >/dev/null 2>&1"
     rs = shell_operator.ssh_exec(ssh, cmd)
@@ -441,6 +471,9 @@ def map_nbd():
     cmd = "sudo curve-nbd map cbd:pool1//vdbenchfile_test_ >/dev/null 2>&1"
     rs = shell_operator.ssh_exec(ssh, cmd)
     assert rs[3] == 0,"map vdbenchfile fail：%s"%rs[2]
+    cmd = "sudo curve-nbd map cbd:pool1//recover_test_ >/dev/null 2>&1"
+    rs = shell_operator.ssh_exec(ssh, cmd)
+    assert rs[3] == 0,"map recover fail：%s"%rs[2]
 
 def delete_nbd():
     client_host = config.client_list[0]
@@ -451,6 +484,9 @@ def delete_nbd():
     cmd = "curve delete --filename /vdbenchfile --user test"
     rs = shell_operator.ssh_exec(ssh, cmd)
     assert rs[3] == 0,"delete /vdbenchfile fail：%s"%rs[2]
+    cmd = "curve delete --filename /recover --user test"
+    rs = shell_operator.ssh_exec(ssh, cmd)
+    assert rs[3] == 0,"delete /recover fail：%s"%rs[2]
 
 def check_host_connect(ip):
     cmd = "ping %s -w3"%ip
@@ -772,7 +808,7 @@ def get_all_chunk_num():
 
 def check_nbd_iops(limit_iops=3000):
     ssh = shell_operator.create_ssh_connect(config.client_list[0],1046, config.abnormal_user)
-    ori_cmd = "iostat -d nb0 1 2 |grep nb0 | awk 'END {print $6}'"
+    ori_cmd = "iostat -d nb0 3 2 |grep nb0 | awk 'END {print $6}'"
     rs = shell_operator.ssh_exec(ssh, ori_cmd)
     kb_wrtn = "".join(rs[1]).strip()
     iops = int(kb_wrtn) / int(config.fio_iosize)
@@ -908,7 +944,7 @@ def clean_kernel_log():
 def check_io_error():
     for host in config.client_list:
         ssh = shell_operator.create_ssh_connect(host, 1046, config.abnormal_user)
-        ori_cmd = "sudo grep \'I/O error\' /var/log/kern.log -R"
+        ori_cmd = "sudo grep \'I/O error\' /var/log/kern.log -R | grep -v nbd2"
         rs = shell_operator.ssh_exec(ssh, ori_cmd)
         if rs[1] != []:
             ori_cmd = "sudo logrotate -vf /etc/logrotate.d/rsyslog"
@@ -1111,6 +1147,7 @@ def pendding_all_cs_recover():
         for host in config.mds_list:
             mds.append(host + ":6666")
         mds_addrs = ",".join(mds)
+        get_chunkserver_list()
         for cs in down_list:
             chunkserver_id = get_chunkserver_id(chunkserver_host,cs)
             assert chunkserver_id != -1
@@ -1162,6 +1199,79 @@ def pendding_all_cs_recover():
                 "host %s chunkserver %d not recover to %d in %d,now is %d" % \
             (chunkserver_host, cs,1,config.recover_time,num))
 
+def pendding_all_cs_recover_online():
+    cs_host = list(config.chunkserver_list)
+    chunkserver_host = random.choice(config.cs_list)
+    cs_host.remove(chunkserver_host)
+    logger.info("|------begin test pendding all chunkserver online,host %s------|"%(chunkserver_host))
+    ssh = shell_operator.create_ssh_connect(chunkserver_host, 1046, config.abnormal_user)
+    ssh_mds = shell_operator.create_ssh_connect(config.mds_list[0], 1046, config.abnormal_user)
+    try:
+        list = get_chunkserver_status(chunkserver_host)
+        up_list = list["up"]
+        csid_list = []
+        mds = []
+        for host in config.mds_list:
+            mds.append(host + ":6666")
+        mds_addrs = ",".join(mds)
+        get_chunkserver_list()
+        for cs in up_list:
+            chunkserver_id = get_chunkserver_id(chunkserver_host,cs)
+            assert chunkserver_id != -1
+            csid_list.append(chunkserver_id)
+            pendding_cmd = "sudo curve-tool -mds_addr=%s -op=set_chunkserver \
+                    -chunkserver_id=%d -chunkserver_status=pendding"%(mds_addrs,chunkserver_id)
+            rs = shell_operator.ssh_exec(ssh_mds,pendding_cmd)
+            assert rs[3] == 0,"pendding chunkserver %d fail,rs is %s"%(cs,rs)
+        time.sleep(180)
+        test_kill_mds(2)
+        chunkserver_host2 = random.choice(config.cs_list)
+        stop_host_cs_process(chunkserver_host2)
+        time.sleep(10)
+        check_nbd_iops()
+        start_host_cs_process(chunkserver_host2)
+        i = 0
+        while i < config.recover_time:
+            check_nbd_iops()
+            i = i + 60
+            time.sleep(60)
+            for cs in up_list:
+                num = get_cs_copyset_num(chunkserver_host,cs)
+                if num != 0:
+                    break
+            if num == 0:
+                break
+        stop_host_cs_process(chunkserver_host)
+        wait_health_ok()
+        if num != 0:
+            logger.error("exist chunkserver %d copyset %d"%(chunkserver_id,num))
+            raise Exception("online pendding chunkserver fail")
+    except Exception as e:
+        #        raise AssertionError()
+        logger.error("error is %s" % e)
+        test_start_mds()
+        cs_list = start_host_cs_process(chunkserver_host)
+        raise
+    test_start_mds()
+    for cs in up_list:
+        start_host_cs_process(chunkserver_host,cs)
+    time.sleep(60)
+    list = get_chunkserver_status(chunkserver_host)
+    up_list = list["up"]
+    for cs in up_list:
+        i = 0
+        while i < config.recover_time:
+            i = i + 10
+            time.sleep(10)
+            num = get_cs_copyset_num(chunkserver_host,cs)
+            logger.info("cs copyset num is %d"%num)
+            if num > 0:
+                break
+        if num == 0:
+            logger.error("get host %s chunkserver %d copyset num is %d"%(chunkserver_host,cs,num))
+            raise Exception(
+                "host %s chunkserver %d not recover to %d in %d,now is %d" % \
+            (chunkserver_host, cs,1,config.recover_time,num))
 
 def test_suspend_recover_copyset():
     chunkserver_host = random.choice(config.chunkserver_list)
@@ -1285,6 +1395,14 @@ def test_start_snap():
                 raise Exception("client io is slow, = %d more than 5s" % (end_iops))
     except Exception as e:
         raise 
+
+def test_start_nginx():
+    client_host = config.client_list[0]
+    logger.info("|------begin start nginx,host %s------|"%(client_host))
+    cmd = "sudo docker start 5ac540f1608d"
+    ssh = shell_operator.create_ssh_connect(client_host, 1046, config.abnormal_user)
+    rs = shell_operator.ssh_exec(ssh, cmd)
+    assert rs[3] == 0,"start nginx docker fail %s"%rs[1]
 
 def start_snap_process(host):
     ssh = shell_operator.create_ssh_connect(host, 1046, config.abnormal_user)
@@ -1698,7 +1816,7 @@ def test_ipmitool_restart_chunkserver():
     start_host_cs_process(chunkserver_host)
 
 def test_ipmitool_restart_client():
-    client_host = config.client_list[1]
+    client_host = config.client_list[0]
     logger.info("|------begin test client ipmitool cycle,host %s------|"%(client_host))
     ssh = shell_operator.create_ssh_connect(client_host, 1046, config.abnormal_user)
     ipmitool_cycle_restart_host(ssh)

@@ -38,11 +38,13 @@ CSDataStore::CSDataStore(std::shared_ptr<LocalFileSystem> lfs,
                          std::shared_ptr<FilePool> chunkFilePool,
                          const DataStoreOptions& options)
     : chunkSize_(options.chunkSize),
-      pageSize_(options.pageSize),
-      baseDir_(options.baseDir),
+      blockSize_(options.blockSize),
+      metaPageSize_(options.metaPageSize),
       locationLimit_(options.locationLimit),
+      baseDir_(options.baseDir),
       chunkFilePool_(chunkFilePool),
-      lfs_(lfs) {
+      lfs_(lfs),
+      enableOdsyncWhenOpenChunkFile_(options.enableOdsyncWhenOpenChunkFile) {
     CHECK(!baseDir_.empty()) << "Create datastore failed";
     CHECK(lfs_ != nullptr) << "Create datastore failed";
     CHECK(chunkFilePool_ != nullptr) << "Create datastore failed";
@@ -146,6 +148,7 @@ CSErrorCode CSDataStore::ReadChunk(ChunkID id,
                                    char * buf,
                                    off_t offset,
                                    size_t length) {
+    (void)sn;
     auto chunkFile = metaCache_.Get(id);
     if (chunkFile == nullptr) {
         return CSErrorCode::ChunkNotExistError;
@@ -154,6 +157,23 @@ CSErrorCode CSDataStore::ReadChunk(ChunkID id,
     CSErrorCode errorCode = chunkFile->Read(buf, offset, length);
     if (errorCode != CSErrorCode::Success) {
         LOG(WARNING) << "Read chunk file failed."
+                     << "ChunkID = " << id;
+        return errorCode;
+    }
+    return CSErrorCode::Success;
+}
+
+CSErrorCode CSDataStore::ReadChunkMetaPage(ChunkID id, SequenceNum sn,
+                                           char * buf) {
+    (void)sn;
+    auto chunkFile = metaCache_.Get(id);
+    if (chunkFile == nullptr) {
+        return CSErrorCode::ChunkNotExistError;
+    }
+
+    CSErrorCode errorCode = chunkFile->ReadMetaPage(buf);
+    if (errorCode != CSErrorCode::Success) {
+        LOG(WARNING) << "Read chunk meta page failed."
                      << "ChunkID = " << id;
         return errorCode;
     }
@@ -231,8 +251,10 @@ CSErrorCode CSDataStore::WriteChunk(ChunkID id,
         options.baseDir = baseDir_;
         options.chunkSize = chunkSize_;
         options.location = cloneSourceLocation;
-        options.pageSize = pageSize_;
+        options.blockSize = blockSize_;
+        options.metaPageSize = metaPageSize_;
         options.metric = metric_;
+        options.enableOdsyncWhenOpenChunkFile = enableOdsyncWhenOpenChunkFile_;
         CSErrorCode errorCode = CreateChunkFile(options, &chunkFile);
         if (errorCode != CSErrorCode::Success) {
             return errorCode;
@@ -246,6 +268,21 @@ CSErrorCode CSDataStore::WriteChunk(ChunkID id,
                                              cost);
     if (errorCode != CSErrorCode::Success) {
         LOG(WARNING) << "Write chunk file failed."
+                     << "ChunkID = " << id;
+        return errorCode;
+    }
+    return CSErrorCode::Success;
+}
+
+CSErrorCode CSDataStore::SyncChunk(ChunkID id) {
+    auto chunkFile = metaCache_.Get(id);
+    if (chunkFile == nullptr) {
+        LOG(WARNING) << "Sync chunk not exist, ChunkID = " << id;
+        return CSErrorCode::Success;
+    }
+    CSErrorCode errorCode = chunkFile->Sync();
+    if (errorCode != CSErrorCode::Success) {
+        LOG(WARNING) << "Sync chunk file failed."
                      << "ChunkID = " << id;
         return errorCode;
     }
@@ -279,7 +316,8 @@ CSErrorCode CSDataStore::CreateCloneChunk(ChunkID id,
         options.location = location;
         options.baseDir = baseDir_;
         options.chunkSize = chunkSize_;
-        options.pageSize = pageSize_;
+        options.blockSize = blockSize_;
+        options.metaPageSize = metaPageSize_;
         options.metric = metric_;
         CSErrorCode errorCode = CreateChunkFile(options, &chunkFile);
         if (errorCode != CSErrorCode::Success) {
@@ -371,7 +409,8 @@ CSErrorCode CSDataStore::loadChunkFile(ChunkID id) {
         options.sn = 0;
         options.baseDir = baseDir_;
         options.chunkSize = chunkSize_;
-        options.pageSize = pageSize_;
+        options.blockSize = blockSize_;
+        options.metaPageSize = metaPageSize_;
         options.metric = metric_;
         CSChunkFilePtr chunkFilePtr =
             std::make_shared<CSChunkFile>(lfs_,
@@ -383,6 +422,10 @@ CSErrorCode CSDataStore::loadChunkFile(ChunkID id) {
         metaCache_.Set(id, chunkFilePtr);
     }
     return CSErrorCode::Success;
+}
+
+ChunkMap CSDataStore::GetChunkMap() {
+    return metaCache_.GetMap();
 }
 
 }  // namespace chunkserver

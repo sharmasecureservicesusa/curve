@@ -31,6 +31,8 @@
 #include <vector>
 #include <chrono>  //NOLINT
 #include <thread>  //NOLINT
+#include <algorithm>
+#include <utility>
 
 #include "brpc/channel.h"
 #include "brpc/controller.h"
@@ -39,6 +41,7 @@
 
 #include "src/common/concurrent/concurrent.h"
 #include "src/common/concurrent/name_lock.h"
+#include "src/mds/common/mds_define.h"
 
 namespace curve {
 namespace mds {
@@ -53,14 +56,101 @@ using ::curve::mds::copyset::ClusterInfo;
 using ::curve::mds::copyset::Copyset;
 using ::curve::mds::copyset::CopysetConstrait;
 using ::curve::common::CopysetInfo;
+using ::curve::common::ChunkServerLocation;
 
 void TopologyServiceManager::RegistChunkServer(
     const ChunkServerRegistRequest *request,
     ChunkServerRegistResponse *response) {
+    if (request->has_blocksize() && request->has_chunksize()) {
+        if (request->blocksize() != mds::g_block_size ||
+            request->chunksize() != mds::g_chunk_size) {
+            response->set_statuscode(kTopoErrCodeConflictBlockSizeAndChunkSize);
+            LOG(WARNING) << "chunk's block size or chunk size is not identical "
+                            "with MDS, block size: "
+                         << mds::g_block_size
+                         << ", request block size: " << request->blocksize()
+                         << ", chunk size: " << mds::g_chunk_size
+                         << ", request chunk size: " << request->chunksize();
+            return;
+        }
+    } else if (request->has_blocksize() || request->has_chunksize()) {
+        LOG(WARNING) << "block size and chunk size must be present or absent "
+                        "at the same time";
+        response->set_statuscode(kTopoErrCodeInvalidParam);
+        return;
+    }
+
     std::string hostIp = request->hostip();
     uint32_t port = request->port();
+    ChunkServerStat stat;
+    bool useChunkFilePoolAsWalPool = false;
+    uint32_t useChunkFilePoolAsWalPoolReserve;
+    bool useChunkFilepool = false;
+    if (request->has_chunkfilepoolsize()) {
+        stat.chunkFilepoolSize = request->chunkfilepoolsize();
+    }
+    if (request->has_usechunkfilepoolaswalpool()) {
+        useChunkFilepool = true;
+        useChunkFilePoolAsWalPool = request->usechunkfilepoolaswalpool();
+    }
+    if (request->has_usechunkfilepoolaswalpoolreserve()) {
+        useChunkFilePoolAsWalPoolReserve =
+            request->usechunkfilepoolaswalpoolreserve();
+    } else if (useChunkFilePoolAsWalPool) {
+        // Error occurs if usechunkfilepoolaswalpool is used,
+        // but no reserve percentage is set
+        LOG(WARNING) << "Received RegistChunkServer request from "
+                             << "parameter setting error, "
+                             << "chunkserverid: " << request->chunkserverid();
+        response->set_statuscode(kTopoErrCodeInvalidParam);
+        return;
+    }
     ::curve::common::NameLockGuard lock(registCsMutex,
         hostIp + ":" + std::to_string(port));
+
+    if (request->has_chunkserverid()) {
+        if (!request->has_token()) {
+            response->set_statuscode(kTopoErrCodeInvalidParam);
+            LOG(ERROR) << "token missing, chunkserverid: "
+                << request->chunkserverid();
+            return;
+        }
+        ChunkServer cs;
+        if (topology_->GetChunkServer(request->chunkserverid(), &cs)) {
+            if (ChunkServerStatus::RETIRED == cs.GetStatus()) {
+                LOG(WARNING) << "Received RegistChunkServer request from "
+                             << "retired chunkserver, "
+                             << "chunkserverid: " << request->chunkserverid();
+                response->set_statuscode(kTopoErrCodeInvalidParam);
+                return;
+            }
+
+            if (cs.GetToken() != request->token()) {
+                LOG(ERROR) << "Check Chunkserver token failed, "
+                           << "token in mds is: " << cs.GetToken()
+                           << ", token in request is: " << request->token();
+                response->set_statuscode(kTopoErrCodeInvalidParam);
+                return;
+            }
+            response->set_statuscode(kTopoErrCodeSuccess);
+            response->set_chunkserverid(cs.GetId());
+            response->set_token(cs.GetToken());
+            topoStat_->UpdateChunkServerStat(cs.GetId(), stat);
+            topologyChunkAllocator_->UpdateChunkFilePoolAllocConfig(
+                useChunkFilepool, useChunkFilePoolAsWalPool,
+                useChunkFilePoolAsWalPoolReserve);
+            ::google::protobuf::Map<::google::protobuf::uint64,
+                ::google::protobuf::uint64> epochMap;
+            int err = registInfoBuilder_->BuildEpochMap(&epochMap);
+            if (err < 0) {
+                LOG(ERROR) << "BuildEpochMap failed, err: " << err;
+                response->set_statuscode(kTopoErrCodeInternalError);
+                return;
+            }
+            response->mutable_epochmap()->swap(epochMap);
+            return;
+        }
+    }
 
     // here we get chunkserver already registered in the cluster that have
     // the same ip and port as what we're trying to register and are running
@@ -82,6 +172,20 @@ void TopologyServiceManager::RegistChunkServer(
         response->set_statuscode(kTopoErrCodeSuccess);
         response->set_chunkserverid(cs.GetId());
         response->set_token(cs.GetToken());
+        topoStat_->UpdateChunkServerStat(cs.GetId(),
+                    stat);
+        topologyChunkAllocator_->UpdateChunkFilePoolAllocConfig(
+            useChunkFilepool, useChunkFilePoolAsWalPool,
+            useChunkFilePoolAsWalPoolReserve);
+        ::google::protobuf::Map<::google::protobuf::uint64,
+            ::google::protobuf::uint64> epochMap;
+        int err = registInfoBuilder_->BuildEpochMap(&epochMap);
+        if (err < 0) {
+            LOG(ERROR) << "BuildEpochMap failed, err: " << err;
+            response->set_statuscode(kTopoErrCodeInternalError);
+            return;
+        }
+        response->mutable_epochmap()->swap(epochMap);
         LOG(WARNING) << "Received duplicated registChunkServer message, "
                       << "hostip = " << hostIp
                       << ", port = " << port;
@@ -147,6 +251,21 @@ void TopologyServiceManager::RegistChunkServer(
         response->set_statuscode(kTopoErrCodeSuccess);
         response->set_chunkserverid(chunkserver.GetId());
         response->set_token(chunkserver.GetToken());
+        ChunkServerStat stat;
+        stat.chunkFilepoolSize = request->chunkfilepoolsize();
+        topoStat_->UpdateChunkServerStat(chunkserver.GetId(), stat);
+        topologyChunkAllocator_->UpdateChunkFilePoolAllocConfig(
+                useChunkFilepool, useChunkFilePoolAsWalPool,
+                useChunkFilePoolAsWalPoolReserve);
+        ::google::protobuf::Map<::google::protobuf::uint64,
+            ::google::protobuf::uint64> epochMap;
+        int err = registInfoBuilder_->BuildEpochMap(&epochMap);
+        if (err < 0) {
+            LOG(ERROR) << "BuildEpochMap failed, err: " << err;
+            response->set_statuscode(kTopoErrCodeInternalError);
+            return;
+        }
+        response->mutable_epochmap()->swap(epochMap);
     } else {
         response->set_statuscode(errcode);
     }
@@ -181,20 +300,7 @@ void TopologyServiceManager::ListChunkServer(
     for (ChunkServerIdType id : chunkserverList) {
         ChunkServer cs;
         if (topology_->GetChunkServer(id, &cs)) {
-            ChunkServerInfo *csInfo = response->add_chunkserverinfos();
-            csInfo->set_chunkserverid(cs.GetId());
-            csInfo->set_disktype(cs.GetDiskType());
-            csInfo->set_hostip(cs.GetHostIp());
-            csInfo->set_externalip(cs.GetExternalHostIp());
-            csInfo->set_port(cs.GetPort());
-            csInfo->set_status(cs.GetStatus());
-            csInfo->set_onlinestate(cs.GetOnlineState());
-
-            ChunkServerState st = cs.GetChunkServerState();
-            csInfo->set_diskstatus(st.GetDiskState());
-            csInfo->set_mountpoint(cs.GetMountPoint());
-            csInfo->set_diskcapacity(st.GetDiskCapacity());
-            csInfo->set_diskused(st.GetDiskUsed());
+            cs.ToChunkServerInfo(response->add_chunkserverinfos());
         } else {
             LOG(ERROR) << "Topology has counter an internal error: "
                        << "[func:] ListChunkServer, "
@@ -243,6 +349,22 @@ void TopologyServiceManager::GetChunkServer(
     csInfo->set_diskcapacity(st.GetDiskCapacity());
     csInfo->set_diskused(st.GetDiskUsed());
     response->set_allocated_chunkserverinfo(csInfo);
+}
+
+void TopologyServiceManager::GetChunkServerInCluster(
+    const GetChunkServerInClusterRequest *request,
+    GetChunkServerInClusterResponse *response) {
+    (void)request;
+    response->set_statuscode(kTopoErrCodeSuccess);
+    auto chunkserverIds = topology_->GetChunkServerInCluster();
+    for (const auto id : chunkserverIds) {
+        ChunkServer cs;
+        if (!topology_->GetChunkServer(id, &cs)) {
+            response->set_statuscode(kTopoErrCodeChunkServerNotFound);
+            return;
+        }
+        cs.ToChunkServerInfo(response->add_chunkserverinfos());
+    }
 }
 
 void TopologyServiceManager::DeleteChunkServer(
@@ -653,11 +775,73 @@ void TopologyServiceManager::ListPoolZone(const ListPoolZoneRequest* request,
     }
 }
 
+void TopologyServiceManager::CreatePoolset(const PoolsetRequest* request,
+                                           PoolsetResponse* response) {
+    if ((request->has_poolsetname()) && (request->has_type())) {
+        PoolsetIdType pid = topology_->FindPoolset(request->poolsetname());
+        if (pid != static_cast<PoolsetIdType>(UNINTIALIZE_ID)) {
+            LOG(WARNING) << "Poolset name conflict with existing poolset, id: "
+                         << pid;
+            response->set_statuscode(kTopoErrCodeNameDuplicated);
+            return;
+        }
+
+        pid = topology_->AllocatePoolsetId();
+        if (pid == static_cast<PoolsetIdType>(UNINTIALIZE_ID)) {
+            response->set_statuscode(kTopoErrCodeAllocateIdFail);
+            return;
+        }
+
+        Poolset poolset(pid, request->poolsetname(), request->type(),
+                        request->desc());
+        int errcode = topology_->AddPoolset(poolset);
+        if (kTopoErrCodeSuccess == errcode) {
+            response->set_statuscode(kTopoErrCodeSuccess);
+            PoolsetInfo *info = response->mutable_poolsetinfo();
+            info->set_poolsetid(pid);
+            info->set_poolsetname(request->poolsetname());
+            info->set_type(request->type());
+            info->set_desc(request->desc());
+        } else {
+            response->set_statuscode(errcode);
+        }
+    } else {
+        response->set_statuscode(kTopoErrCodeInvalidParam);
+    }
+}
+
+void TopologyServiceManager::DeletePoolset(const PoolsetRequest* request,
+                                           PoolsetResponse* response) {
+    Poolset poolset;
+    if (request->has_poolsetid()) {
+        if (!topology_->GetPoolset(request->poolsetid(), &poolset)) {
+            response->set_statuscode(kTopoErrCodePoolsetNotFound);
+            return;
+        }
+    } else if (request->has_poolsetname()) {
+        if (!topology_->GetPoolset(request->poolsetname(), &poolset)) {
+            response->set_statuscode(kTopoErrCodePoolsetNotFound);
+            return;
+        }
+    } else {
+        response->set_statuscode(kTopoErrCodeInvalidParam);
+        return;
+    }
+
+    int errcode = topology_->RemovePoolset(poolset.GetId());
+    response->set_statuscode(errcode);
+}
+
 void TopologyServiceManager::CreatePhysicalPool(
     const PhysicalPoolRequest *request,
     PhysicalPoolResponse *response) {
-    if ((request->has_physicalpoolname()) &&
-        (request->has_desc())) {
+    if ((request->has_physicalpoolname()) && (request->has_desc()) &&
+        (request->has_poolsetname())) {
+        Poolset poolset;
+        if (!topology_->GetPoolset(request->poolsetname(), &poolset)) {
+            response->set_statuscode(kTopoErrCodePoolsetNotFound);
+            return;
+        }
         PoolIdType pid = topology_->AllocatePhysicalPoolId();
         if (pid ==
             static_cast<PoolIdType>(UNINTIALIZE_ID)) {
@@ -666,6 +850,7 @@ void TopologyServiceManager::CreatePhysicalPool(
         }
         PhysicalPool pool(pid,
                           request->physicalpoolname(),
+                          poolset.GetId(),
                           request->desc());
 
         int errcode = topology_->AddPhysicalPool(pool);
@@ -675,6 +860,8 @@ void TopologyServiceManager::CreatePhysicalPool(
             info->set_physicalpoolid(pid);
             info->set_physicalpoolname(request->physicalpoolname());
             info->set_desc(request->desc());
+            info->set_poolsetid(pool.GetPoolsetId());
+            info->set_poolsetname(poolset.GetName());
             response->set_allocated_physicalpoolinfo(info);
         } else {
             response->set_statuscode(errcode);
@@ -693,8 +880,9 @@ void TopologyServiceManager::DeletePhysicalPool(
             response->set_statuscode(kTopoErrCodePhysicalPoolNotFound);
             return;
         }
-    } else if (request->has_physicalpoolname()) {
-        if (!topology_->GetPhysicalPool(request->physicalpoolname(), &pool)) {
+    } else if (request->has_physicalpoolname() && request->has_poolsetname()) {
+        if (!topology_->GetPhysicalPool(request->physicalpoolname(),
+             request->poolsetname(), &pool)) {
             response->set_statuscode(kTopoErrCodePhysicalPoolNotFound);
             return;
         }
@@ -729,13 +917,71 @@ void TopologyServiceManager::GetPhysicalPool(const PhysicalPoolRequest *request,
     PhysicalPoolInfo *info = new PhysicalPoolInfo();
     info->set_physicalpoolid(pool.GetId());
     info->set_physicalpoolname(pool.GetName());
+
+    assert(pool.GetPoolsetId() != UNINTIALIZE_ID);
+    Poolset poolset;
+    if (!topology_->GetPoolset(pool.GetPoolsetId(), &poolset)) {
+        response->set_statuscode(kTopoErrCodeInternalError);
+        return;
+    }
+    info->set_poolsetid(pool.GetPoolsetId());
+    info->set_poolsetname(poolset.GetName());
     info->set_desc(pool.GetDesc());
     response->set_allocated_physicalpoolinfo(info);
+}
+
+void TopologyServiceManager::GetPoolset(const PoolsetRequest *request,
+                                        PoolsetResponse *response) {
+    Poolset poolset;
+    if (request->has_poolsetid()) {
+        if (!topology_->GetPoolset(request->poolsetid(), &poolset)) {
+            response->set_statuscode(kTopoErrCodePoolsetNotFound);
+            return;
+        }
+    } else if (request->has_poolsetname()) {
+        if (!topology_->GetPoolset(request->poolsetname(), &poolset)) {
+            response->set_statuscode(kTopoErrCodePoolsetNotFound);
+            return;
+        }
+    } else {
+        response->set_statuscode(kTopoErrCodeInvalidParam);
+        return;
+    }
+
+    response->set_statuscode(kTopoErrCodeSuccess);
+    PoolsetInfo *info = response->mutable_poolsetinfo();
+    info->set_poolsetid(poolset.GetId());
+    info->set_poolsetname(poolset.GetName());
+    info->set_type(poolset.GetType());
+    info->set_desc(poolset.GetDesc());
+}
+
+void TopologyServiceManager::ListPoolset(const ListPoolsetRequest* /*request*/,
+                                         ListPoolsetResponse* response) {
+    response->set_statuscode(kTopoErrCodeSuccess);
+    auto poolsetList = topology_->GetPoolsetInCluster();
+    for (PoolsetIdType id : poolsetList) {
+        Poolset poolset;
+        if (topology_->GetPoolset(id, &poolset)) {
+            PoolsetInfo* info = response->add_poolsetinfos();
+            info->set_poolsetid(poolset.GetId());
+            info->set_poolsetname(poolset.GetName());
+            info->set_type(poolset.GetType());
+            info->set_desc(poolset.GetDesc());
+        } else {
+            LOG(ERROR) << "Topology has counter an internal error: "
+                       << "[func:] ListPoolset, "
+                       << "[msg:] Poolset not found, id = " << id;
+            response->set_statuscode(kTopoErrCodeInternalError);
+            return;
+        }
+    }
 }
 
 void TopologyServiceManager::ListPhysicalPool(
     const ListPhysicalPoolRequest *request,
     ListPhysicalPoolResponse *response) {
+    (void)request;
     response->set_statuscode(kTopoErrCodeSuccess);
     auto poolList = topology_->GetPhysicalPoolInCluster();
     for (PoolIdType id : poolList) {
@@ -744,6 +990,19 @@ void TopologyServiceManager::ListPhysicalPool(
             PhysicalPoolInfo *info = response->add_physicalpoolinfos();
             info->set_physicalpoolid(pool.GetId());
             info->set_physicalpoolname(pool.GetName());
+            assert(pool.GetPoolsetId() != UNINTIALIZE_ID);
+            Poolset poolset;
+            if (!topology_->GetPoolset(pool.GetPoolsetId(), &poolset)) {
+                LOG(WARNING)
+                        << "Failed to get poolset, id: " << pool.GetPoolsetId();
+                response->clear_physicalpoolinfos();
+                response->set_statuscode(kTopoErrCodeInternalError);
+                return;
+            }
+            info->set_poolsetid(pool.GetPoolsetId());
+            info->set_poolsetname(poolset.GetName());
+
+            info->set_poolsetid(pool.GetPoolsetId());
             info->set_desc(pool.GetDesc());
         } else {
             LOG(ERROR) << "Topology has counter an internal error: "
@@ -752,6 +1011,44 @@ void TopologyServiceManager::ListPhysicalPool(
                        << id;
             response->set_statuscode(kTopoErrCodeInternalError);
             return;
+        }
+    }
+}
+
+void TopologyServiceManager::ListPhysicalPoolsInPoolset(
+        const ListPhysicalPoolsInPoolsetRequest* request,
+        ListPhysicalPoolResponse* response) {
+    response->set_statuscode(kTopoErrCodeSuccess);
+    int sz = request->poolsetid_size();
+    if (sz <= 0) {
+        response->set_statuscode(kTopoErrCodeInvalidParam);
+        return;
+    }
+    for (int i = 0; i < sz; ++i) {
+        Poolset poolset;
+        PoolsetIdType psId = request->poolsetid(i);
+        if (!topology_->GetPoolset(psId, &poolset)) {
+            response->set_statuscode(kTopoErrCodePoolsetNotFound);
+            return;
+        }
+
+        const auto& pidList = poolset.GetPhysicalPoolList();
+        for (PhysicalPoolIdType id : pidList) {
+            PhysicalPool pool;
+            if (topology_->GetPhysicalPool(id, &pool)) {
+                PhysicalPoolInfo* info = response->add_physicalpoolinfos();
+                info->set_physicalpoolid(pool.GetId());
+                info->set_physicalpoolname(pool.GetName());
+                info->set_desc(pool.GetDesc());
+                info->set_poolsetid(pool.GetPoolsetId());
+                info->set_poolsetname(poolset.GetName());
+            } else {
+                LOG(ERROR) << "Topology has counter an internal error: "
+                           << "[func:] ListPhysicalPoolsInPoolset, "
+                           << "[msg:] physicalpool not found, id = " << id;
+                response->set_statuscode(kTopoErrCodeInternalError);
+                return;
+            }
         }
     }
 }
@@ -1114,7 +1411,8 @@ void TopologyServiceManager::CreateLogicalPool(
     rap,
     userPolicy,
     cTime,
-    false);
+    false,
+    true);
     lPool.SetStatus(status);
 
     int errcode = topology_->AddLogicalPool(lPool);
@@ -1301,6 +1599,7 @@ void TopologyServiceManager::ListLogicalPool(
             info->set_redundanceandplacementpolicy(rapStr);
             info->set_userpolicy(policyStr);
             info->set_allocatestatus(lPool.GetStatus());
+            info->set_scanenable(lPool.ScanEnable());
         } else {
             LOG(ERROR) << "Topology has counter an internal error: "
                        << "[func:] ListLogicalPool, "
@@ -1318,6 +1617,15 @@ void TopologyServiceManager::SetLogicalPool(
     int errcode = topology_->UpdateLogicalPoolAllocateStatus(
         request->status(), request->logicalpoolid());
     response->set_statuscode(errcode);
+}
+
+void TopologyServiceManager::SetLogicalPoolScanState(
+    const SetLogicalPoolScanStateRequest* request,
+    SetLogicalPoolScanStateResponse* response) {
+    auto lpid = request->logicalpoolid();
+    auto scanEnable = request->scanenable();
+    auto retCode = topology_->UpdateLogicalPoolScanState(lpid, scanEnable);
+    response->set_statuscode(retCode);
 }
 
 void TopologyServiceManager::GetChunkServerListInCopySets(
@@ -1388,21 +1696,51 @@ void TopologyServiceManager::GetCopySetsInChunkServer(
 }
 
 void TopologyServiceManager::GetCopySetsInCluster(
-                      const GetCopySetsInClusterRequest* request,
-                      GetCopySetsInClusterResponse* response) {
-    response->set_statuscode(kTopoErrCodeSuccess);
-    std::vector<CopySetKey> copysets =
-                    topology_->GetCopySetsInCluster();
-    for (const CopySetKey& copyset : copysets) {
-        CopysetInfo *info = response->add_copysetinfos();
-        info->set_logicalpoolid(copyset.first);
-        info->set_copysetid(copyset.second);
+    const GetCopySetsInClusterRequest* request,
+    GetCopySetsInClusterResponse* response) {
+    auto filter = [&](const CopySetInfo& copysetInfo) {
+        if (request->filterscaning() && !copysetInfo.GetScaning()) {
+            return false;
+        }
+
+        return true;
+    };
+
+    auto logicalPoolIds = topology_->GetLogicalPoolInCluster();
+    std::sort(logicalPoolIds.begin(), logicalPoolIds.end());
+    for (const auto& lpid : logicalPoolIds) {
+        auto copysetInfos =
+            topology_-> GetCopySetInfosInLogicalPool(lpid, filter);
+        for (auto& copysetInfo : copysetInfos) {
+            CopysetInfo* info = response->add_copysetinfos();
+            ConvertCopyset(copysetInfo, info);
+        }
     }
+
+    response->set_statuscode(kTopoErrCodeSuccess);
+}
+
+void TopologyServiceManager::GetCopyset(const GetCopysetRequest* request,
+                                        GetCopysetResponse* response) {
+    CopySetInfo copysetInfo;
+    auto lpid = request->logicalpoolid();
+    auto copysetId = request->copysetid();
+    CopySetKey copysetKey(lpid, copysetId);
+
+    if (!topology_->GetCopySet(copysetKey, &copysetInfo)) {
+        response->set_statuscode(kTopoErrCodeCopySetNotFound);
+        return;
+    }
+
+    response->set_statuscode(kTopoErrCodeSuccess);
+    auto info = response->mutable_copysetinfo();
+    ConvertCopyset(copysetInfo, info);
 }
 
 void TopologyServiceManager::GetClusterInfo(
     const GetClusterInfoRequest* request,
     GetClusterInfoResponse* response) {
+    (void)request;
     ClusterInformation info;
     if (topology_->GetClusterInfo(&info)) {
         response->set_statuscode(kTopoErrCodeSuccess);
@@ -1432,6 +1770,7 @@ void TopologyServiceManager::SetCopysetsAvailFlag(
 void TopologyServiceManager::ListUnAvailCopySets(
           const ListUnAvailCopySetsRequest* request,
           ListUnAvailCopySetsResponse* response) {
+    (void)request;
     std::vector<CopySetKey> copysets =
                     topology_->GetCopySetsInCluster();
     for (const CopySetKey& copyset : copysets) {
@@ -1445,6 +1784,34 @@ void TopologyServiceManager::ListUnAvailCopySets(
         }
     }
     response->set_statuscode(kTopoErrCodeSuccess);
+}
+
+void TopologyServiceManager::ConvertCopyset(const CopySetInfo& in,
+                                            ::curve::common::CopysetInfo* out) {
+    out->set_logicalpoolid(in.GetLogicalPoolId());
+    out->set_copysetid(in.GetId());
+    out->set_scaning(in.GetScaning());
+    out->set_lastscansec(in.GetLastScanSec());
+    out->set_lastscanconsistent(in.GetLastScanConsistent());
+}
+
+void TopologyServiceManager::ListChunkFormatStatus(
+    const ListChunkFormatStatusRequest* request,
+    ListChunkFormatStatusResponse* response) {
+    std::vector<ChunkServerIdType> chunkserverlist =
+        topology_->GetChunkServerInCluster();
+    for (auto& id : chunkserverlist) {
+        ChunkServer cs;
+        ChunkServerStat stat;
+        if (topology_->GetChunkServer(id, &cs) &&
+            topoStat_->GetChunkServerStat(id, &stat)) {
+            ChunkFormatStatus* status = response->add_chunkformatstatus();
+            status->set_chunkserverid(id);
+            status->set_ip(cs.GetHostIp());
+            status->set_port(cs.GetPort());
+            status->set_formatpercent(stat.chunkFilepoolFormatPercent);
+        }
+    }
 }
 
 }  // namespace topology

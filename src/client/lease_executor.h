@@ -55,6 +55,12 @@ struct LeaseRefreshResult {
     FInfo_t finfo;
 };
 
+class LeaseExecutorBase {
+ public:
+    virtual ~LeaseExecutorBase() = default;
+    virtual bool RefreshLease() { return true; }
+};
+
 /**
  * 每个vdisk对应的fileinstance都会与mds保持心跳
  * 心跳通过LeaseExecutor实现，LeaseExecutor定期
@@ -62,7 +68,7 @@ struct LeaseRefreshResult {
  * 然后检查版本信息是否变更，如果变更就需要通知iomanager
  * 更新版本。如果续约失败，就需要将用户新发下来的io直接错误返回
  */
-class LeaseExecutor {
+class LeaseExecutor : public LeaseExecutorBase {
  public:
     /**
      * 构造函数
@@ -70,7 +76,7 @@ class LeaseExecutor {
      * @param: mdsclient是与mds续约的client
      * @param: iomanager会在续约失败或者版本变更的时候进行io调度
      */
-    LeaseExecutor(const LeaseOption& leaseOpt, UserInfo_t userinfo,
+    LeaseExecutor(const LeaseOption& leaseOpt, const UserInfo& userinfo,
                   MDSClient* mdscllent, IOManager4File* iomanager);
 
     ~LeaseExecutor();
@@ -83,11 +89,6 @@ class LeaseExecutor {
      * @return: 成功返回true，否则返回false
      */
     bool Start(const FInfo_t& fi, const LeaseSession_t&  lease);
-
-    /**
-     * 获取当前lease的sessionid信息，外围close文件的时候需要用到
-     */
-    std::string GetLeaseSessionID();
 
     /**
      * 停止续约
@@ -103,7 +104,7 @@ class LeaseExecutor {
      * 测试使用，主动失效增加刷新失败
      */
     void InvalidLease() {
-        for (int i = 0; i <= leaseoption_.mdsRefreshTimesPerLease; i++) {
+        for (uint32_t i = 0; i <= leaseoption_.mdsRefreshTimesPerLease; i++) {
             IncremRefreshFailed();
         }
     }
@@ -112,7 +113,7 @@ class LeaseExecutor {
      * @brief 续约任务执行者
      * @return 是否继续执行refresh session任务
      */
-    bool RefreshLease();
+    bool RefreshLease() override;
 
     /**
      * @brief 测试使用，重置refresh session task
@@ -170,7 +171,7 @@ class RefreshSessionTask : public brpc::PeriodicTask {
  public:
     using Task = std::function<bool(void)>;
 
-    RefreshSessionTask(LeaseExecutor* leaseExecutor,
+    RefreshSessionTask(LeaseExecutorBase* leaseExecutor,
                        uint64_t intervalUs)
         : leaseExecutor_(leaseExecutor),
           refreshIntervalUs_(intervalUs),
@@ -243,7 +244,7 @@ class RefreshSessionTask : public brpc::PeriodicTask {
     }
 
  private:
-    LeaseExecutor* leaseExecutor_;
+    LeaseExecutorBase* leaseExecutor_;
     uint64_t refreshIntervalUs_;
 
     bool stopped_;

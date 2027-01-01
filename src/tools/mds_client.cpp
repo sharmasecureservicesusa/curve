@@ -27,6 +27,9 @@ DECLARE_uint64(rpcRetryTimes);
 namespace curve {
 namespace tool {
 
+std::string rootUserName;      // NOLINT
+std::string rootUserPassword;  // NOLINT
+
 int MDSClient::Init(const std::string& mdsAddr) {
     return Init(mdsAddr, std::to_string(kDefaultMdsDummyPort));
 }
@@ -204,9 +207,8 @@ int MDSClient::ListDir(const std::string& dirName,
         }
         return 0;
     }
-    std::cout << "ListDir fail with errCode: "
-              << response.statuscode() << std::endl;
-        return -1;
+    std::cout << "ListDir fail with errCode: " << response.statuscode()
+              << std::endl;
     return -1;
 }
 
@@ -268,12 +270,21 @@ int MDSClient::DeleteFile(const std::string& fileName, bool forcedelete) {
     return -1;
 }
 
-int MDSClient::CreateFile(const std::string& fileName, uint64_t length) {
+int MDSClient::CreateFile(const CreateFileContext& context) {
     curve::mds::CreateFileRequest request;
     curve::mds::CreateFileResponse response;
-    request.set_filename(fileName);
-    request.set_filetype(curve::mds::FileType::INODE_PAGEFILE);
-    request.set_filelength(length);
+    request.set_filename(context.name);
+    if (context.type == curve::mds::FileType::INODE_PAGEFILE) {
+        request.set_filetype(curve::mds::FileType::INODE_PAGEFILE);
+        request.set_filelength(context.length);
+        request.set_poolset(context.poolset);
+        request.set_stripeunit(context.stripeUnit);
+        request.set_stripecount(context.stripeCount);
+    } else {
+        assert(context.type == curve::mds::FileType::INODE_DIRECTORY);
+        request.set_filetype(curve::mds::FileType::INODE_DIRECTORY);
+    }
+
     FillUserInfo(&request);
     curve::mds::CurveFSService_Stub stub(&channel_);
 
@@ -288,6 +299,29 @@ int MDSClient::CreateFile(const std::string& fileName, uint64_t length) {
         return 0;
     }
     std::cout << "CreateFile fail with errCode: "
+              << StatusCode_Name(response.statuscode()) << std::endl;
+    return -1;
+}
+
+int MDSClient::ExtendVolume(const std::string& fileName, uint64_t newSize) {
+    curve::mds::ExtendFileRequest request;
+    curve::mds::ExtendFileResponse response;
+    request.set_filename(fileName);
+    request.set_newsize(newSize);
+    FillUserInfo(&request);
+    curve::mds::CurveFSService_Stub stub(&channel_);
+    auto fp = &curve::mds::CurveFSService_Stub::ExtendFile;
+    if (SendRpcToMds(&request, &response, &stub, fp) != 0) {
+        std::cout << "extendFile from all mds fail!" << std::endl;
+        return -1;
+    }
+
+    if (response.has_statuscode() &&
+                response.statuscode() == StatusCode::kOK) {
+                std::cout << "extendFile success!" << std::endl;
+        return 0;
+    }
+    std::cout << "extendFile fail with errCode: "
               << response.statuscode() << std::endl;
     return -1;
 }
@@ -736,11 +770,16 @@ int MDSClient::GetCopySetsInChunkServer(
     return -1;
 }
 
-int MDSClient::GetCopySetsInCluster(std::vector<CopysetInfo>* copysets) {
+int MDSClient::GetCopySetsInCluster(std::vector<CopysetInfo>* copysets,
+                                    bool filterScaning) {
     assert(copysets != nullptr);
     curve::mds::topology::GetCopySetsInClusterRequest request;
     curve::mds::topology::GetCopySetsInClusterResponse response;
     curve::mds::topology::TopologyService_Stub stub(&channel_);
+
+    if (filterScaning) {
+        request.set_filterscaning(true);
+    }
 
     auto fp = &curve::mds::topology::TopologyService_Stub::GetCopySetsInCluster;
     if (SendRpcToMds(&request, &response, &stub, fp) != 0) {
@@ -758,6 +797,32 @@ int MDSClient::GetCopySetsInCluster(std::vector<CopysetInfo>* copysets) {
     }
     std::cout << "GetCopySetsInCluster fail with errCode: "
               << response.statuscode() << std::endl;
+    return -1;
+}
+
+
+int MDSClient::GetCopyset(PoolIdType lpid,
+                          CopySetIdType copysetId,
+                          CopysetInfo* copysetInfo) {
+    curve::mds::topology::GetCopysetRequest request;
+    curve::mds::topology::GetCopysetResponse response;
+    curve::mds::topology::TopologyService_Stub stub(&channel_);
+
+    request.set_logicalpoolid(lpid);
+    request.set_copysetid(copysetId);
+    auto fn = &curve::mds::topology::TopologyService_Stub::GetCopyset;
+    if (SendRpcToMds(&request, &response, &stub, fn) != 0) {
+        std::cout << "GetCopyset from all mds fail!" << std::endl;
+        return -1;
+    }
+
+    auto retCode = response.statuscode();
+    if (retCode == kTopoErrCodeSuccess) {
+        *copysetInfo = response.copysetinfo();
+        return 0;
+    }
+
+    std::cout << "GetCopyset fail with retCode: " << retCode << std::endl;
     return -1;
 }
 
@@ -846,7 +911,7 @@ int MDSClient::GetListenAddrFromDummyPort(const std::string& dummyAddr,
 void MDSClient::GetMdsOnlineStatus(std::map<std::string, bool>* onlineStatus) {
     assert(onlineStatus != nullptr);
     onlineStatus->clear();
-    for (const auto item : dummyServerMap_) {
+    for (const auto &item : dummyServerMap_) {
         std::string listenAddr;
         int res = GetListenAddrFromDummyPort(item.second, &listenAddr);
         // 如果获取到的监听地址与记录的mds地址不一致，也认为不在线
@@ -894,7 +959,7 @@ int MDSClient::GetMetric(const std::string& metricName, std::string* value) {
 
 bool MDSClient::ChangeMDServer() {
     currentMdsIndex_++;
-    if (currentMdsIndex_ > mdsAddrVec_.size() - 1) {
+    if (currentMdsIndex_ > static_cast<int>(mdsAddrVec_.size() - 1)) {
         currentMdsIndex_ = 0;
     }
     if (channel_.Init(mdsAddrVec_[currentMdsIndex_].c_str(),
@@ -906,7 +971,7 @@ bool MDSClient::ChangeMDServer() {
 
 std::vector<std::string> MDSClient::GetCurrentMds() {
     std::vector<std::string> leaderAddrs;
-    for (const auto item : dummyServerMap_) {
+    for (const auto &item : dummyServerMap_) {
         // 获取status来判断正在服务的地址
         std::string status;
         MetricRet ret = metricClient_.GetMetric(item.second,
@@ -943,6 +1008,31 @@ int MDSClient::RapidLeaderSchedule(PoolIdType lpoolId) {
     std::cout << "RapidLeaderSchedule fail with errCode: "
         << response.statuscode() << std::endl;
     return -1;
+}
+
+int MDSClient::SetLogicalPoolScanState(PoolIdType lpid, bool scanEnable) {
+    ::curve::mds::topology::SetLogicalPoolScanStateRequest request;
+    ::curve::mds::topology::SetLogicalPoolScanStateResponse response;
+    ::curve::mds::topology::TopologyService_Stub stub(&channel_);
+
+    request.set_logicalpoolid(lpid);
+    request.set_scanenable(scanEnable);
+
+    auto fn =
+        &::curve::mds::topology::TopologyService_Stub::SetLogicalPoolScanState;
+    if (SendRpcToMds(&request, &response, &stub, fn) != 0) {
+        std::cout << "SetLogicalPoolScanState from all mds fail!" << std::endl;
+        return -1;
+    }
+
+    auto retCode = response.statuscode();
+    if (retCode != ::curve::mds::topology::kTopoErrCodeSuccess) {
+        std::cout << "SetLogicalPoolScanState fail with retCode: "
+                  << retCode << std::endl;
+        return -1;
+    }
+
+    return 0;
 }
 
 int MDSClient::QueryChunkServerRecoverStatus(
@@ -1053,14 +1143,57 @@ void MDSClient::FillUserInfo(T* request) {
     request->set_owner(userName_);
     request->set_date(date);
 
-    if (!userName_.compare("root") &&
-        password_.compare("")) {
-        std::string str2sig = Authenticator::GetString2Signature(date,
-                                                                 userName_);
-        std::string sig = Authenticator::CalcString2Signature(str2sig,
-                                                              password_);
+    if (userName_ == rootUserName && !password_.empty()) {
+        std::string str2sig =
+            Authenticator::GetString2Signature(date, userName_);
+        std::string sig =
+            Authenticator::CalcString2Signature(str2sig, password_);
         request->set_signature(sig);
     }
 }
+
+int MDSClient::ListPoolset(std::vector<PoolsetInfo>* poolsets) {
+    assert(poolsets != nullptr);
+    curve::mds::topology::ListPoolsetRequest request;
+    curve::mds::topology::ListPoolsetResponse response;
+    curve::mds::topology::TopologyService_Stub stub(&channel_);
+
+    auto fp = &curve::mds::topology::TopologyService_Stub::ListPoolset;
+    if (0 != SendRpcToMds(&request, &response, &stub, fp)) {
+        std::cout << "ListPoolset fail" << std::endl;
+        return -1;
+    }
+
+    if (response.statuscode() == curve::mds::topology::kTopoErrCodeSuccess) {
+        auto* mut = response.mutable_poolsetinfos();
+        poolsets->insert(poolsets->end(), std::make_move_iterator(mut->begin()),
+                         std::make_move_iterator(mut->end()));
+        return 0;
+    }
+
+    std::cout << "ListPoolset fail with errCode: " << response.statuscode()
+              << std::endl;
+    return -1;
+}
+
+int MDSClient::ListChunkFormatStatus(
+    std::vector<ChunkFormatStatus>* formatStatuses) {
+    assert(formatStatuses != nullptr);
+    curve::mds::topology::ListChunkFormatStatusRequest request;
+    curve::mds::topology::ListChunkFormatStatusResponse response;
+    curve::mds::topology::TopologyService_Stub stub(&channel_);
+
+    auto fp = &curve::mds::topology::TopologyService_Stub::
+                  ListChunkFormatStatus;  // NOLINT
+    if (0 != SendRpcToMds(&request, &response, &stub, fp)) {
+        std::cout << "ListChunkFormatStatus fail" << std::endl;
+        return -1;
+    }
+    for (auto stat : response.chunkformatstatus()) {
+        formatStatuses->push_back(stat);
+    }
+    return 0;
+}
+
 }  // namespace tool
 }  // namespace curve

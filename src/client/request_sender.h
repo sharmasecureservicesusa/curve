@@ -59,7 +59,6 @@ class RequestSender {
      * @param sn:文件版本号
      * @param offset:读的偏移
      * @param length:读的长度
-     * @param appliedindex:需要读到>=appliedIndex的数据
      * @param sourceInfo 数据源信息
      * @param done:上一层异步回调的closure
      */
@@ -67,13 +66,14 @@ class RequestSender {
                   uint64_t sn,
                   off_t offset,
                   size_t length,
-                  uint64_t appliedindex,
                   const RequestSourceInfo& sourceInfo,
                   ClientClosure *done);
 
     /**
    * 写Chunk
    * @param idinfo为chunk相关的id信息
+   * @param fileId: file id
+   * @param epoch: file epoch
    * @param sn:文件版本号
    * @param data 要写入的数据
     *@param offset:写的偏移
@@ -82,6 +82,8 @@ class RequestSender {
    * @param done:上一层异步回调的closure
    */
     int WriteChunk(const ChunkIDInfo& idinfo,
+                   uint64_t fileId,
+                   uint64_t epoch,
                    uint64_t sn,
                    const butil::IOBuf& data,
                    off_t offset,

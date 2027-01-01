@@ -24,11 +24,15 @@
 #define SRC_CHUNKSERVER_COPYSET_NODE_H_
 
 #include <butil/memory/ref_counted.h>
+#include <braft/repeated_timer_task.h>
+#include <bthread/condition_variable.h>
 
+#include <condition_variable>
 #include <string>
 #include <vector>
 #include <climits>
 #include <memory>
+#include <deque>
 
 #include "src/chunkserver/concurrent_apply/concurrent_apply.h"
 #include "src/chunkserver/datastore/chunkserver_datastore.h"
@@ -39,10 +43,12 @@
 #include "src/chunkserver/raftsnapshot/define.h"
 #include "src/chunkserver/raftsnapshot/curve_snapshot_writer.h"
 #include "src/common/string_util.h"
+#include "src/common/concurrent/task_thread_pool.h"
 #include "src/chunkserver/raft_node.h"
 #include "proto/heartbeat.pb.h"
 #include "proto/chunk.pb.h"
 #include "proto/common.pb.h"
+#include "proto/scan.pb.h"
 
 namespace curve {
 namespace chunkserver {
@@ -51,6 +57,7 @@ using ::google::protobuf::RpcController;
 using ::google::protobuf::Closure;
 using ::curve::mds::heartbeat::ConfigChangeType;
 using ::curve::common::Peer;
+using ::curve::common::TaskThreadPool;
 
 class CopysetNodeManager;
 
@@ -99,6 +106,24 @@ class ConfigurationChangeDone : public braft::Closure {
     ConfigurationChange expectedCfgChange;
 };
 
+class CopysetNode;
+
+class SyncChunkThread : public curve::common::Uncopyable {
+ public:
+    friend class CopysetNode;
+    SyncChunkThread() = default;
+    ~SyncChunkThread();
+    void Run();
+    void Init(CopysetNode* node);
+    void Stop();
+ private:
+    bool running_;
+    std::mutex mtx_;
+    std::shared_ptr<std::condition_variable> cond_;
+    std::thread syncThread_;
+    CopysetNode* node_;
+};
+
 /**
  * 一个Copyset Node就是一个复制组的副本
  */
@@ -144,6 +169,16 @@ class CopysetNode : public braft::StateMachine,
      */
     CopysetID GetCopysetId() const;
 
+    virtual void SetScan(bool scan);
+
+    virtual bool GetScan() const;
+
+    virtual void SetLastScan(uint64_t time);
+
+    virtual uint64_t GetLastScan() const;
+
+    virtual std::vector<ScanMap>& GetFailedScanMap();
+
     /**
      * 返回复制组数据目录
      * @return
@@ -155,6 +190,18 @@ class CopysetNode : public braft::StateMachine,
      * @return
      */
     virtual bool IsLeaderTerm() const;
+
+    /**
+     * check if current node is in lease leader
+     * @return
+     */
+    virtual bool IsLeaseLeader(const braft::LeaderLeaseStatus &lease_status) const;  // NOLINT
+
+    /**
+     * check if current node is expired
+     * @return
+     */
+    virtual bool IsLeaseExpired(const braft::LeaderLeaseStatus &lease_status) const;  // NOLINT
 
     /**
      * 返回当前的任期
@@ -239,6 +286,12 @@ class CopysetNode : public braft::StateMachine,
     virtual void GetStatus(NodeStatus *status);
 
     /**
+     * @brief: get raft node leader lease status
+     * @param status[out]: raft node leader lease status
+     */
+    virtual void GetLeaderLeaseStatus(braft::LeaderLeaseStatus *status);
+
+    /**
      * 获取此copyset的leader上的status
      * @param leaderStaus[out]: leader copyset node status
      * @return 获取成功返回true，获取失败返回false
@@ -273,7 +326,7 @@ class CopysetNode : public braft::StateMachine,
      * @param peers:返回的成员列表(输出参数)
      * @return
      */
-    void ListPeers(std::vector<Peer>* peers);
+    virtual void ListPeers(std::vector<Peer>* peers);
 
     /**
      * @brief initialize raft node options corresponding to the copyset node
@@ -377,6 +430,10 @@ class CopysetNode : public braft::StateMachine,
      * better for test
      */
  public:
+    // sync trigger seconds
+    static uint32_t syncTriggerSeconds_;
+    // shared to sync pool
+    static std::shared_ptr<TaskThreadPool<>> copysetSyncPool_;
     /**
      * 从文件中解析copyset配置版本信息
      * @param filePath:文件路径
@@ -390,6 +447,27 @@ class CopysetNode : public braft::StateMachine,
      * @return 0 成功，-1 failed
      */
     int SaveConfEpoch(const std::string &filePath);
+
+ public:
+    void save_snapshot_background(::braft::SnapshotWriter *writer,
+                                  ::braft::Closure *done);
+
+    void ShipToSync(ChunkID chunkId) {
+        if (enableOdsyncWhenOpenChunkFile_) {
+            return;
+        }
+
+        curve::common::LockGuard lg(chunkIdsLock_);
+        chunkIdsToSync_.push_back(chunkId);
+    }
+
+    void HandleSyncTimerOut();
+
+    void SyncAllChunks();
+
+    void ForceSyncAllChunks();
+
+    void WaitSnapshotDone();
 
  private:
     inline std::string GroupId() {
@@ -430,7 +508,7 @@ class CopysetNode : public braft::StateMachine,
     // The log storage for braft
     CurveSegmentLogStorage* logStorage_;
     // 并发模块
-    ConcurrentApplyModule *concurrentapply_;
+    ConcurrentApplyModule *concurrentapply_ = nullptr;
     // 配置版本持久化工具接口
     std::unique_ptr<ConfEpochFile> epochFile_;
     // 复制组的apply index
@@ -446,6 +524,27 @@ class CopysetNode : public braft::StateMachine,
     // transfer leader的目标，状态为TRANSFERRING时有效
     Peer transferee_;
     int64_t lastSnapshotIndex_;
+    // scan status
+    bool scaning_;
+    // last scan time
+    uint64_t lastScanSec_;
+    // failed check scanmap
+    std::vector<ScanMap> failedScanMaps_;
+
+    // enable O_DSYNC when open file
+    bool enableOdsyncWhenOpenChunkFile_;
+    // sync chunk thread
+    SyncChunkThread syncThread_;
+    // chunkIds need to sync
+    std::deque<ChunkID> chunkIdsToSync_;
+    // lock for chunkIdsToSync_
+    mutable curve::common::Mutex chunkIdsLock_;
+    // is syncing
+    std::atomic<bool> isSyncing_;
+    // do snapshot check syncing interval
+    uint32_t checkSyncingIntervalMs_;
+    // async snapshot future object
+    std::future<void> snapshotFuture_;
 };
 
 }  // namespace chunkserver

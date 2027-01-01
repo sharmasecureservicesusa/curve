@@ -133,6 +133,14 @@ void HeartbeatManager::UpdateChunkServerStatistics(
         stat.chunkSizeUsedBytes = request.stats().chunksizeusedbytes();
         stat.chunkSizeLeftBytes = request.stats().chunksizeleftbytes();
         stat.chunkSizeTrashedBytes = request.stats().chunksizetrashedbytes();
+        if (request.stats().has_chunkfilepoolsize()) {
+            stat.chunkFilepoolSize = request.stats().chunkfilepoolsize();
+        }
+
+        if (request.stats().has_chunkfilepoolformatpercent()) {
+            stat.chunkFilepoolFormatPercent =
+                request.stats().chunkfilepoolformatpercent();  // NOLINT
+        }
 
         for (int i = 0; i < request.copysetinfos_size(); i++) {
             CopysetStat cstat;
@@ -205,6 +213,9 @@ void HeartbeatManager::ChunkServerHeartbeat(
     UpdateChunkServerDiskStatus(request);
 
     UpdateChunkServerStatistics(request);
+
+    UpdateChunkServerVersion(request);
+
     // no copyset info in the request
     if (request.copysetinfos_size() == 0) {
         response->set_statuscode(HeartbeatStatusCode::hbRequestNoCopyset);
@@ -317,7 +328,7 @@ bool HeartbeatManager::FromHeartbeatCopySetInfoToTopologyOne(
 
     // set peers
     std::set<ChunkServerIdType> peers;
-    ChunkServerIdType leader;
+    ChunkServerIdType leader = UNINTIALIZE_ID;
     for (auto value : info.peers()) {
         ChunkServerIdType res = GetChunkserverIdByPeerStr(value.address());
         if (UNINTIALIZE_ID == res) {
@@ -331,6 +342,13 @@ bool HeartbeatManager::FromHeartbeatCopySetInfoToTopologyOne(
         }
         peers.emplace(res);
     }
+
+    if (leader == UNINTIALIZE_ID) {
+        LOG(ERROR) << "leader not found, logicalpoolid: "
+                   << info.logicalpoolid()
+                   << ", copysetid: " << info.copysetid();
+    }
+
     topoCopysetInfo.SetCopySetMembers(peers);
 
     // set leader
@@ -348,6 +366,18 @@ bool HeartbeatManager::FromHeartbeatCopySetInfoToTopologyOne(
         }
         topoCopysetInfo.SetCandidate(res);
     }
+
+    // set scaning
+    if (info.has_scaning()) {
+        topoCopysetInfo.SetScaning(info.scaning());
+    }
+
+    // set last scan and last scan consistent
+    if (info.has_lastscansec()) {
+        topoCopysetInfo.SetLastScanSec(info.lastscansec());
+        topoCopysetInfo.SetLastScanConsistent(info.scanmap_size() == 0);
+    }
+
     *out = topoCopysetInfo;
     return true;
 }
@@ -373,10 +403,22 @@ ChunkServerIdType HeartbeatManager::GetChunkserverIdByPeerStr(
                << ", port: " << port << " from topology";
     return UNINTIALIZE_ID;
 }
+
+void HeartbeatManager::UpdateChunkServerVersion(
+    const ChunkServerHeartbeatRequest &request) {
+    // update chunkServer version
+    if (request.has_version()) {
+        int ret = topology_->UpdateChunkServerVersion(request.version(),
+                                                      request.chunkserverid());
+        if (ret != 0) {
+            LOG(ERROR)
+                << "heartbeat UpdateChunkServerVersion failed, chunkServerId: "
+                << request.chunkserverid() << ", version: " << request.version()
+                << ", error is: " << ret;
+        }
+    }
+}
+
 }  // namespace heartbeat
 }  // namespace mds
 }  // namespace curve
-
-
-
-

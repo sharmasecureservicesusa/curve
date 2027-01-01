@@ -114,6 +114,8 @@ using ChunkServerMetricPtr = std::unique_ptr<ChunkServerMetric>;
 struct LogicalPoolMetric {
     const std::string kTopologyLogicalPoolMetricPrefix =
         "topology_metric_logicalPool_";
+    // server number
+    bvar::Status<uint32_t> serverNum;
     // chunkserver number
     bvar::Status<uint32_t> chunkServerNum;
     // copyset number
@@ -176,7 +178,18 @@ struct LogicalPoolMetric {
     // bytes have alloced
     bvar::Status<uint64_t> logicalAlloc;
 
+    // bandwidth of reading
+    bvar::Status<uint64_t> readRate;
+    // bandwidth of writing
+    bvar::Status<uint64_t> writeRate;
+    // IOPS of reading
+    bvar::Status<uint64_t> readIOPS;
+    // IOPS of writing
+    bvar::Status<uint64_t> writeIOPS;
+
     explicit LogicalPoolMetric(const std::string &logicalPoolName) :
+        serverNum(kTopologyLogicalPoolMetricPrefix,
+            logicalPoolName + "_server_num", 0),
         chunkServerNum(kTopologyLogicalPoolMetricPrefix,
             logicalPoolName + "_chunkserver_num", 0),
         copysetNum(kTopologyLogicalPoolMetricPrefix,
@@ -234,12 +247,71 @@ struct LogicalPoolMetric {
         logicalCapacity(kTopologyLogicalPoolMetricPrefix,
             logicalPoolName + "_logicalCapacity", 0),
         logicalAlloc(kTopologyLogicalPoolMetricPrefix,
-            logicalPoolName + "_logicalAlloc", 0) {}
+            logicalPoolName + "_logicalAlloc", 0),
+        readRate(kTopologyLogicalPoolMetricPrefix,
+            logicalPoolName + "_readRate", 0),
+        writeRate(kTopologyLogicalPoolMetricPrefix,
+            logicalPoolName + "_writeRate", 0),
+        readIOPS(kTopologyLogicalPoolMetricPrefix,
+            logicalPoolName + "_readIOPS", 0),
+        writeIOPS(kTopologyLogicalPoolMetricPrefix,
+            logicalPoolName + "_writeIOPS", 0)
+            {}
 };
 using LogicalPoolMetricPtr = std::unique_ptr<LogicalPoolMetric>;
 
+struct ClusterMetric {
+    const std::string kTopologyClusterMetricPrefix =
+        "topology_metric_cluster_";
+
+    // server number
+    bvar::Status<uint32_t> serverNum;
+    // chunkserver number
+    bvar::Status<uint32_t> chunkServerNum;
+    // copyset number
+    bvar::Status<uint32_t> copysetNum;
+    // logical pool number
+    bvar::Status<uint32_t> logicalPoolNum;
+    // bandwidth of reading
+    bvar::Status<uint64_t> readRate;
+    // bandwidth of writing
+    bvar::Status<uint64_t> writeRate;
+    // IOPS of reading
+    bvar::Status<uint64_t> readIOPS;
+    // IOPS of writing
+    bvar::Status<uint64_t> writeIOPS;
+    // logical total capacity
+    bvar::Status<uint64_t> logicalCapacity;
+    // bytes have alloced
+    bvar::Status<uint64_t> logicalAlloc;
+
+    ClusterMetric() :
+        serverNum(kTopologyClusterMetricPrefix,
+            + "server_num", 0),
+        chunkServerNum(kTopologyClusterMetricPrefix,
+            + "chunkserver_num", 0),
+        copysetNum(kTopologyClusterMetricPrefix,
+            + "copyset_num", 0),
+        logicalPoolNum(kTopologyClusterMetricPrefix,
+            + "logicalpool_num", 0),
+        readRate(kTopologyClusterMetricPrefix,
+            + "readRate", 0),
+        writeRate(kTopologyClusterMetricPrefix,
+            + "writeRate", 0),
+        readIOPS(kTopologyClusterMetricPrefix,
+            + "readIOPS", 0),
+        writeIOPS(kTopologyClusterMetricPrefix,
+            + "writeIOPS", 0),
+        logicalCapacity(kTopologyClusterMetricPrefix,
+            + "logicalCapacity", 0),
+        logicalAlloc(kTopologyClusterMetricPrefix,
+            + "logicalAlloc", 0) {}
+};
+using ClusterMetricPtr = std::unique_ptr<ClusterMetric>;
+
 extern std::map<PoolIdType, LogicalPoolMetricPtr> gLogicalPoolMetrics;
 extern std::map<ChunkServerIdType, ChunkServerMetricPtr> gChunkServerMetrics;
+extern ClusterMetricPtr gClusterMetrics;
 
 class TopologyMetricService {
  public:

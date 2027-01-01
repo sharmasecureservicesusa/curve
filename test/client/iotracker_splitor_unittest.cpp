@@ -83,12 +83,11 @@ class IOTrackerSplitorTest : public ::testing::Test {
  public:
     void SetUp() {
         fiu_init(0);
-        fopt.metaServerOpt.mdsAddrs.push_back("127.0.0.1:9104");
-        fopt.metaServerOpt.mdsRPCTimeoutMs = 500;
-        fopt.metaServerOpt.mdsRPCRetryIntervalUS = 50000;
+        fopt.metaServerOpt.rpcRetryOpt.addrs.push_back("127.0.0.1:9104");
+        fopt.metaServerOpt.rpcRetryOpt.rpcTimeoutMs = 500;
+        fopt.metaServerOpt.rpcRetryOpt.rpcRetryIntervalUS = 50000;
         fopt.loginfo.logLevel = 0;
         fopt.ioOpt.ioSplitOpt.fileIOSplitMaxSizeKB = 64;
-        fopt.ioOpt.ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
         fopt.ioOpt.ioSenderOpt.failRequestOpt.chunkserverRPCTimeoutMS = 1000;
         fopt.ioOpt.ioSenderOpt.failRequestOpt.chunkserverOPMaxRetry = 3;
         fopt.ioOpt.ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 500;   // NOLINT
@@ -105,8 +104,10 @@ class IOTrackerSplitorTest : public ::testing::Test {
         userinfo.owner = "userinfo";
         userinfo.password = "12345";
 
-        mdsclient_.Initialize(fopt.metaServerOpt);
-        fileinstance_->Initialize("/test", &mdsclient_, userinfo, fopt);
+        mdsclient_ = std::make_shared<MDSClient>();
+        mdsclient_->Initialize(fopt.metaServerOpt);
+        fileinstance_->Initialize("/test", mdsclient_, userinfo, OpenFlags{},
+                                  fopt);
         InsertMetaCache();
 
         SourceReader::GetInstance().SetOption(fopt);
@@ -118,7 +119,7 @@ class IOTrackerSplitorTest : public ::testing::Test {
         writeData.clear();
         fileinstance_->Close();
         fileinstance_->UnInitialize();
-        mdsclient_.UnInitialize();
+        mdsclient_.reset();
         delete fileinstance_;
 
         SourceReader::GetInstance().Stop();
@@ -171,8 +172,7 @@ class IOTrackerSplitorTest : public ::testing::Test {
         openresponse->set_allocated_fileinfo(fin);
         FakeReturn* openfakeret = new FakeReturn(nullptr, static_cast<void*>(openresponse));      // NOLINT
         curvefsservice.SetOpenFile(openfakeret);
-        // open will set the finfo for file instance
-        fileinstance_->Open("1_userinfo_.txt", userinfo);
+        fileinstance_->Open();
 
         /**
          * 2. set closefile response
@@ -294,7 +294,7 @@ class IOTrackerSplitorTest : public ::testing::Test {
         fi.segmentsize = 1 * 1024 * 1024 * 1024ul;
         SegmentInfo sinfo;
         LogicalPoolCopysetIDInfo_t lpcsIDInfo;
-        mdsclient_.GetOrAllocateSegment(true, 0, &fi, &sinfo);
+        mdsclient_->GetOrAllocateSegment(true, 0, &fi, nullptr, &sinfo);
         int count = 0;
         for (auto iter : sinfo.chunkvec) {
             uint64_t index = (sinfo.startoffset + count*fi.chunksize )
@@ -303,9 +303,9 @@ class IOTrackerSplitorTest : public ::testing::Test {
             ++count;
         }
 
-        std::vector<CopysetInfo> cpinfoVec;
-        mdsclient_.GetServerList(lpcsIDInfo.lpid,
-                                    lpcsIDInfo.cpidVec, &cpinfoVec);
+        std::vector<CopysetInfo<ChunkServerID>> cpinfoVec;
+        mdsclient_->GetServerList(lpcsIDInfo.lpid, lpcsIDInfo.cpidVec,
+                                  &cpinfoVec);
 
         for (auto iter : cpinfoVec) {
             mc->UpdateCopysetInfo(lpcsIDInfo.lpid, iter.cpid_, iter);
@@ -319,9 +319,29 @@ class IOTrackerSplitorTest : public ::testing::Test {
         curvefsservice.SetCloseFile(closeFakeRet);
     }
 
+    void PrepareOpenFile() {
+        openResp_.set_statuscode(curve::mds::StatusCode::kOK);
+        auto* session = openResp_.mutable_protosession();
+        session->set_sessionid("xxx");
+        session->set_leasetime(10000);
+        session->set_createtime(10000);
+        session->set_sessionstatus(curve::mds::SessionStatus::kSessionOK);
+        auto* fileinfo = openResp_.mutable_fileinfo();
+        fileinfo->set_id(1);
+        fileinfo->set_filename("filename");
+        fileinfo->set_parentid(0);
+        fileinfo->set_length(10ULL * 1024 * 1024 * 1024);
+        fileinfo->set_blocksize(4096);
+
+        fakeOpen_.reset(
+            new FakeReturn(nullptr, static_cast<void*>(&openResp_)));
+
+        curvefsservice.SetOpenFile(fakeOpen_.get());
+    }
+
     FileClient *fileClient_;
     UserInfo_t userinfo;
-    MDSClient mdsclient_;
+    std::shared_ptr<MDSClient> mdsclient_;
     FileServiceOption fopt;
     FileInstance *fileinstance_;
     brpc::Server server;
@@ -330,6 +350,9 @@ class IOTrackerSplitorTest : public ::testing::Test {
     FakeReturn *getsegmentfakeret;
     FakeReturn *notallocatefakeret;
     FakeReturn *getsegmentfakeretclone;
+
+    OpenFileResponse openResp_;
+    std::unique_ptr<FakeReturn> fakeOpen_;
 };
 
 TEST_F(IOTrackerSplitorTest, AsyncStartRead) {
@@ -337,7 +360,6 @@ TEST_F(IOTrackerSplitorTest, AsyncStartRead) {
     mockschuler->DelegateToFake();
 
     curve::client::IOManager4File* iomana = fileinstance_->GetIOManager4File();
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     iomana->SetRequestScheduler(mockschuler);
 
     CurveAioContext aioctx;
@@ -350,7 +372,7 @@ TEST_F(IOTrackerSplitorTest, AsyncStartRead) {
 
     ioreadflag = false;
     char* data = static_cast<char*>(aioctx.buf);
-    iomana->AioRead(&aioctx, &mdsclient_, UserDataType::RawBuffer);
+    iomana->AioRead(&aioctx, mdsclient_.get(), UserDataType::RawBuffer);
 
     {
         std::unique_lock<std::mutex> lk(readmtx);
@@ -372,7 +394,6 @@ TEST_F(IOTrackerSplitorTest, AsyncStartWrite) {
     mockschuler->DelegateToFake();
 
     curve::client::IOManager4File* iomana = fileinstance_->GetIOManager4File();
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     iomana->SetRequestScheduler(mockschuler);
 
     CurveAioContext aioctx;
@@ -392,7 +413,7 @@ TEST_F(IOTrackerSplitorTest, AsyncStartWrite) {
     fi.chunksize = 4 * 1024 * 1024;
     fi.segmentsize = 1 * 1024 * 1024 * 1024ul;
     iowriteflag = false;
-    iomana->AioWrite(&aioctx, &mdsclient_, UserDataType::RawBuffer);
+    iomana->AioWrite(&aioctx, mdsclient_.get(), UserDataType::RawBuffer);
 
     {
         std::unique_lock<std::mutex> lk(writemtx);
@@ -418,7 +439,6 @@ TEST_F(IOTrackerSplitorTest, StartRead) {
     mockschuler->DelegateToFake();
 
     curve::client::IOManager4File* iomana = fileinstance_->GetIOManager4File();
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     iomana->SetRequestScheduler(mockschuler);
 
     uint64_t offset = 4 * 1024 * 1024 - 4 * 1024;
@@ -426,7 +446,7 @@ TEST_F(IOTrackerSplitorTest, StartRead) {
     char* data = new char[length];
 
     auto threadfunc = [&]() {
-        iomana->Read(data, offset, length, &mdsclient_);
+        iomana->Read(data, offset, length, mdsclient_.get());
     };
     std::thread process(threadfunc);
 
@@ -449,7 +469,6 @@ TEST_F(IOTrackerSplitorTest, StartWrite) {
     mockschuler->DelegateToFake();
 
     curve::client::IOManager4File* iomana = fileinstance_->GetIOManager4File();
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     iomana->SetRequestScheduler(mockschuler);
 
     uint64_t offset = 4 * 1024 * 1024 - 4 * 1024;
@@ -461,7 +480,7 @@ TEST_F(IOTrackerSplitorTest, StartWrite) {
     memset(buf + 4 * 1024 + chunk_size, 'c', 4 * 1024);
 
     auto threadfunc = [&]() {
-        iomana->Write(buf, offset, length, &mdsclient_);
+        iomana->Write(buf, offset, length, mdsclient_.get());
     };
     std::thread process(threadfunc);
 
@@ -498,7 +517,7 @@ TEST_F(IOTrackerSplitorTest, ManagerAsyncStartRead) {
 
     ioreadflag = false;
     char* data = static_cast<char*>(aioctx->buf);
-    ioctxmana->AioRead(aioctx, &mdsclient_, UserDataType::RawBuffer);
+    ioctxmana->AioRead(aioctx, mdsclient_.get(), UserDataType::RawBuffer);
 
     {
         std::unique_lock<std::mutex> lk(readmtx);
@@ -516,7 +535,6 @@ TEST_F(IOTrackerSplitorTest, ManagerAsyncStartWrite) {
     MockRequestScheduler* mockschuler = new MockRequestScheduler;
     mockschuler->DelegateToFake();
 
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     auto ioctxmana = fileinstance_->GetIOManager4File();
     ioctxmana->SetRequestScheduler(mockschuler);
 
@@ -535,7 +553,7 @@ TEST_F(IOTrackerSplitorTest, ManagerAsyncStartWrite) {
     memset(data + 4 * 1024 + chunk_size, 'c', 4 * 1024);
 
     iowriteflag = false;
-    ioctxmana->AioWrite(aioctx, &mdsclient_, UserDataType::RawBuffer);
+    ioctxmana->AioWrite(aioctx, mdsclient_.get(), UserDataType::RawBuffer);
 
     {
         std::unique_lock<std::mutex> lk(writemtx);
@@ -654,7 +672,6 @@ TEST_F(IOTrackerSplitorTest, ManagerStartRead) {
     MockRequestScheduler* mockschuler = new MockRequestScheduler;
     mockschuler->DelegateToFake();
 
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     auto ioctxmana = fileinstance_->GetIOManager4File();
     ioctxmana->SetRequestScheduler(mockschuler);
 
@@ -663,10 +680,8 @@ TEST_F(IOTrackerSplitorTest, ManagerStartRead) {
     char* data = new char[length];
 
     auto threadfunc = [&]() {
-        ASSERT_EQ(length, ioctxmana->Read(data,
-                                        offset,
-                                        length,
-                                        &mdsclient_));
+        ASSERT_EQ(length,
+                  ioctxmana->Read(data, offset, length, mdsclient_.get()));
     };
     std::thread process(threadfunc);
 
@@ -687,7 +702,6 @@ TEST_F(IOTrackerSplitorTest, ManagerStartWrite) {
     MockRequestScheduler* mockschuler = new MockRequestScheduler;
     mockschuler->DelegateToFake();
 
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     auto ioctxmana = fileinstance_->GetIOManager4File();
     ioctxmana->SetRequestScheduler(mockschuler);
 
@@ -700,10 +714,7 @@ TEST_F(IOTrackerSplitorTest, ManagerStartWrite) {
     memset(buf + 4 * 1024 + chunk_size, 'c', 4 * 1024);
 
     auto threadfunc = [&]() {
-        ioctxmana->Write(buf,
-                        offset,
-                        length,
-                        &mdsclient_);
+        ioctxmana->Write(buf, offset, length, mdsclient_.get());
     };
     std::thread process(threadfunc);
 
@@ -736,8 +747,9 @@ TEST_F(IOTrackerSplitorTest, ExceptionTest_TEST) {
     rootuserinfo.owner = "root";
     rootuserinfo.password = "root_password";
 
-    ASSERT_TRUE(fileserv->Initialize("/test", &mdsclient_, rootuserinfo, fopt));
-    ASSERT_EQ(LIBCURVE_ERROR::OK, fileserv->Open("1_userinfo_.txt", userinfo));
+    ASSERT_TRUE(fileserv->Initialize("/test", mdsclient_, rootuserinfo,
+                                     OpenFlags{}, fopt));
+    ASSERT_EQ(LIBCURVE_ERROR::OK, fileserv->Open());
     curve::client::IOManager4File* iomana = fileserv->GetIOManager4File();
     MetaCache* mc = fileserv->GetIOManager4File()->GetMetaCache();
 
@@ -756,8 +768,8 @@ TEST_F(IOTrackerSplitorTest, ExceptionTest_TEST) {
 
     auto threadfunc = [&]() {
         iotracker->SetUserDataType(UserDataType::RawBuffer);
-        iotracker->StartWrite(
-            nullptr, offset, length, &mdsclient_, &fi);
+        iotracker->StartWrite(nullptr, offset, length, mdsclient_.get(),
+            &fi, nullptr);
     };
 
     std::thread process(threadfunc);
@@ -765,7 +777,7 @@ TEST_F(IOTrackerSplitorTest, ExceptionTest_TEST) {
 
     uint64_t off = 4 * 1024 * 1024 * 1024ul - 4 * 1024;
     uint64_t len = 4 * 1024 * 1024 + 8 * 1024;
-    iomana->Write(buf, off, len, &mdsclient_);
+    iomana->Write(buf, off, len, mdsclient_.get());
 
     if (process.joinable()) {
         process.join();
@@ -783,7 +795,6 @@ TEST_F(IOTrackerSplitorTest, BoundaryTEST) {
     MockRequestScheduler* mockschuler = new MockRequestScheduler;
     mockschuler->DelegateToFake();
 
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     auto ioctxmana = fileinstance_->GetIOManager4File();
     ioctxmana->SetRequestScheduler(mockschuler);
 
@@ -799,10 +810,8 @@ TEST_F(IOTrackerSplitorTest, BoundaryTEST) {
     memset(buf + 4 * 1024 + chunk_size, 'c', 4 * 1024);
 
     auto threadfunc = [&]() {
-        ASSERT_EQ(-1 * LIBCURVE_ERROR::FAILED, ioctxmana->Write(buf,
-                                                                offset,
-                                                                length,
-                                                                &mdsclient_));
+        ASSERT_EQ(-1 * LIBCURVE_ERROR::FAILED,
+                  ioctxmana->Write(buf, offset, length, mdsclient_.get()));
     };
     std::thread process(threadfunc);
 
@@ -843,13 +852,9 @@ TEST_F(IOTrackerSplitorTest, largeIOTest) {
 
     std::vector<RequestContext*> reqlist;
     auto dataCopy = writeData;
-    ASSERT_EQ(0, curve::client::Splitor::IO2ChunkRequests(iotracker, mc,
-                                                            &reqlist,
-                                                            &dataCopy,
-                                                            offset,
-                                                            length,
-                                                            &mdsclient_,
-                                                            &fi));
+    ASSERT_EQ(0, curve::client::Splitor::IO2ChunkRequests(
+                     iotracker, mc, &reqlist, &dataCopy, offset, length,
+                     mdsclient_.get(), &fi, nullptr));
     ASSERT_EQ(2, reqlist.size());
 
     RequestContext* first = reqlist.front();
@@ -870,7 +875,6 @@ TEST_F(IOTrackerSplitorTest, largeIOTest) {
     ASSERT_EQ(4 * 1024 * 1024 - length, first->offset_);
     ASSERT_EQ(64 * 1024, first->rawlength_);
     ASSERT_EQ(0, first->seq_);
-    ASSERT_EQ(0, first->appliedindex_);
 
     ASSERT_EQ(1, second->idinfo_.cid_);
     ASSERT_EQ(3, second->idinfo_.cpid_);
@@ -878,7 +882,6 @@ TEST_F(IOTrackerSplitorTest, largeIOTest) {
     ASSERT_EQ(4 * 1024 * 1024 - 64 * 1024, second->offset_);
     ASSERT_EQ(64 * 1024, second->rawlength_);
     ASSERT_EQ(0, second->seq_);
-    ASSERT_EQ(0, second->appliedindex_);
     delete[] buf;
 }
 
@@ -896,7 +899,7 @@ TEST_F(IOTrackerSplitorTest, InvalidParam) {
 
     ASSERT_EQ(-1, curve::client::Splitor::IO2ChunkRequests(
                       nullptr, mc, &reqlist, &iobuf, offset, length,
-                      &mdsclient_, &fi));
+                      mdsclient_.get(), &fi, nullptr));
 
     ASSERT_EQ(-1, curve::client::Splitor::SingleChunkIO2ChunkRequests(
                       nullptr, mc,
@@ -904,7 +907,7 @@ TEST_F(IOTrackerSplitorTest, InvalidParam) {
 
     ASSERT_EQ(-1, curve::client::Splitor::IO2ChunkRequests(
                       iotracker, nullptr, &reqlist, &iobuf, offset, length,
-                      &mdsclient_, nullptr));
+                      mdsclient_.get(), nullptr, nullptr));
 
     ASSERT_EQ(-1, curve::client::Splitor::SingleChunkIO2ChunkRequests(
                       iotracker, nullptr,
@@ -912,11 +915,12 @@ TEST_F(IOTrackerSplitorTest, InvalidParam) {
 
     ASSERT_EQ(-1, curve::client::Splitor::IO2ChunkRequests(
                       iotracker, mc, &reqlist, &iobuf, offset, length,
-                      &mdsclient_, nullptr));
+                      mdsclient_.get(), nullptr, nullptr));
 
     ASSERT_EQ(
         -1, curve::client::Splitor::IO2ChunkRequests(
-                iotracker, mc, &reqlist, &iobuf, offset, length, nullptr, &fi));
+                iotracker, mc, &reqlist, &iobuf, offset, length, nullptr,
+                &fi, nullptr));
 
     ASSERT_EQ(0, curve::client::Splitor::SingleChunkIO2ChunkRequests(
                      iotracker, mc,
@@ -924,7 +928,7 @@ TEST_F(IOTrackerSplitorTest, InvalidParam) {
 
     ASSERT_EQ(-1, curve::client::Splitor::IO2ChunkRequests(
                       iotracker, mc, nullptr, &iobuf, offset, length,
-                      &mdsclient_, nullptr));
+                      mdsclient_.get(), nullptr, nullptr));
 
     ASSERT_EQ(-1, curve::client::Splitor::SingleChunkIO2ChunkRequests(
                       iotracker, mc,
@@ -932,7 +936,7 @@ TEST_F(IOTrackerSplitorTest, InvalidParam) {
 
     ASSERT_EQ(-1, curve::client::Splitor::IO2ChunkRequests(
                       iotracker, mc, &reqlist, nullptr, offset, length,
-                      &mdsclient_, nullptr));
+                      mdsclient_.get(), nullptr, nullptr));
 
     iotracker->SetOpType(OpType::WRITE);
     ASSERT_EQ(-1,
@@ -943,13 +947,15 @@ TEST_F(IOTrackerSplitorTest, InvalidParam) {
     iotracker->SetOpType(OpType::WRITE);
     ASSERT_EQ(-1, curve::client::Splitor::IO2ChunkRequests(
                       iotracker, mc, &reqlist, nullptr, offset, length,
-                      &mdsclient_, &fi));
+                      mdsclient_.get(), &fi, nullptr));
+
+    // ASSERT_EQ(-1, Splitor::CalcDiscardSegments(nullptr));
 
     delete iotracker;
     delete[] buf;
 }
 
-TEST(SplitorTest, RequestSourceInfoTest) {
+TEST_F(IOTrackerSplitorTest, RequestSourceInfoTest) {
     IOTracker ioTracker(nullptr, nullptr, nullptr);
     ioTracker.SetOpType(OpType::READ);
 
@@ -1075,13 +1081,9 @@ TEST_F(IOTrackerSplitorTest, stripeTest) {
     mc->UpdateChunkInfoByIndex(1, chinfo1);
 
     std::vector<RequestContext*> reqlist;
-    ASSERT_EQ(0, curve::client::Splitor::IO2ChunkRequests(iotracker, mc,
-                                                            &reqlist,
-                                                            &dataCopy,
-                                                            offset,
-                                                            length,
-                                                            &mdsclient_,
-                                                            &fi));
+    ASSERT_EQ(0, curve::client::Splitor::IO2ChunkRequests(
+                     iotracker, mc, &reqlist, &dataCopy, offset, length,
+                     mdsclient_.get(), &fi, nullptr));
 
     ASSERT_EQ(2, reqlist.size());
     RequestContext* first = reqlist.front();
@@ -1108,13 +1110,9 @@ TEST_F(IOTrackerSplitorTest, stripeTest) {
     dataCopy.append(buf, length);
     mc->UpdateChunkInfoByIndex(3, chinfo);
     mc->UpdateChunkInfoByIndex(4, chinfo1);
-    ASSERT_EQ(0, curve::client::Splitor::IO2ChunkRequests(iotracker, mc,
-                                                            &reqlist,
-                                                            &dataCopy,
-                                                            offset,
-                                                            length,
-                                                            &mdsclient_,
-                                                            &fi));
+    ASSERT_EQ(0, curve::client::Splitor::IO2ChunkRequests(
+                     iotracker, mc, &reqlist, &dataCopy, offset, length,
+                     mdsclient_.get(), &fi, nullptr));
     ASSERT_EQ(2, reqlist.size());
     first = reqlist.front();
     reqlist.erase(reqlist.begin());
@@ -1166,7 +1164,7 @@ TEST_F(IOTrackerSplitorTest, TestDisableStripeForStripeFile) {
     std::vector<RequestContext*> reqlist;
     ASSERT_EQ(0,
               Splitor::IO2ChunkRequests(&ioTracker, cache, &reqlist, &dataCopy,
-                                        offset, length, &mdsclient_, &fi));
+                    offset, length, mdsclient_.get(), &fi, nullptr));
 
     ASSERT_EQ(2, reqlist.size());
     auto* first = reqlist[0];
@@ -1192,7 +1190,6 @@ TEST_F(IOTrackerSplitorTest, StartReadNotAllocateSegment) {
     mockschuler->DelegateToFake();
 
     curve::client::IOManager4File* iomana = fileinstance_->GetIOManager4File();
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     iomana->SetRequestScheduler(mockschuler);
 
     uint64_t offset = 1 * 1024 * 1024 * 1024 + 4 * 1024 * 1024 - 4 * 1024;
@@ -1200,7 +1197,7 @@ TEST_F(IOTrackerSplitorTest, StartReadNotAllocateSegment) {
     char* data = new char[length];
 
     auto threadfunc = [&]() {
-        iomana->Read(data, offset, length, &mdsclient_);
+        iomana->Read(data, offset, length, mdsclient_.get());
     };
     std::thread process(threadfunc);
 
@@ -1220,7 +1217,6 @@ TEST_F(IOTrackerSplitorTest, AsyncStartReadNotAllocateSegment) {
     mockschuler->DelegateToFake();
 
     curve::client::IOManager4File* iomana = fileinstance_->GetIOManager4File();
-    MetaCache* mc = fileinstance_->GetIOManager4File()->GetMetaCache();
     iomana->SetRequestScheduler(mockschuler);
 
     CurveAioContext aioctx;
@@ -1233,7 +1229,7 @@ TEST_F(IOTrackerSplitorTest, AsyncStartReadNotAllocateSegment) {
 
     ioreadflag = false;
     char* data = static_cast<char*>(aioctx.buf);
-    iomana->AioRead(&aioctx, &mdsclient_, UserDataType::RawBuffer);
+    iomana->AioRead(&aioctx, mdsclient_.get(), UserDataType::RawBuffer);
 
     {
         std::unique_lock<std::mutex> lk(readmtx);
@@ -1264,7 +1260,7 @@ TEST_F(IOTrackerSplitorTest, StartReadNotAllocateSegment2) {
     char* data = new char[length];
 
     auto threadfunc = [&]() {
-        iomana->Read(data, offset, length, &mdsclient_);
+        iomana->Read(data, offset, length, mdsclient_.get());
     };
     std::thread process(threadfunc);
 
@@ -1303,7 +1299,7 @@ TEST_F(IOTrackerSplitorTest, AsyncStartReadNotAllocateSegment2) {
 
     ioreadflag = false;
     char* data = static_cast<char*>(aioctx.buf);
-    iomana->AioRead(&aioctx, &mdsclient_, UserDataType::RawBuffer);
+    iomana->AioRead(&aioctx, mdsclient_.get(), UserDataType::RawBuffer);
 
     {
         std::unique_lock<std::mutex> lk(readmtx);
@@ -1323,16 +1319,21 @@ TEST_F(IOTrackerSplitorTest, AsyncStartReadNotAllocateSegment2) {
 // read the chunks some haven't been write from clone volume with clonesource
 TEST_F(IOTrackerSplitorTest, StartReadNotAllocateSegmentFromOrigin) {
     curvefsservice.SetGetOrAllocateSegmentFakeReturn(notallocatefakeret);
-    curvefsservice.SetGetOrAllocateSegmentFakeReturnForClone
-                                                (getsegmentfakeretclone);
+    curvefsservice.SetGetOrAllocateSegmentFakeReturnForClone(
+        getsegmentfakeretclone);
+
+    PrepareOpenFile();
+
     MockRequestScheduler* mockschuler = new MockRequestScheduler;
     mockschuler->DelegateToFake();
 
     FileInstance* fileinstance2 = new FileInstance();
     userinfo.owner = "cloneuser-test1";
     userinfo.password = "12345";
-    mdsclient_.Initialize(fopt.metaServerOpt);
-    fileinstance2->Initialize("/clonesource", &mdsclient_, userinfo, fopt);
+    mdsclient_->Initialize(fopt.metaServerOpt);
+    fileinstance2->Initialize("/clonesource", mdsclient_, userinfo, OpenFlags{},
+                              fopt);
+    ASSERT_EQ(LIBCURVE_ERROR::OK, fileinstance2->Open());
 
     MockRequestScheduler* mockschuler2 = new MockRequestScheduler;
     mockschuler2->DelegateToFake();
@@ -1372,7 +1373,7 @@ TEST_F(IOTrackerSplitorTest, StartReadNotAllocateSegmentFromOrigin) {
     char* data = new char[length];
 
     auto threadfunc = [&]() {
-        iomana->Read(data, offset, length, &mdsclient_);
+        iomana->Read(data, offset, length, mdsclient_.get());
     };
     std::thread process(threadfunc);
 
@@ -1399,14 +1400,18 @@ TEST_F(IOTrackerSplitorTest, AsyncStartReadNotAllocateSegmentFromOrigin) {
     curvefsservice.SetGetOrAllocateSegmentFakeReturn(notallocatefakeret);
     curvefsservice.SetGetOrAllocateSegmentFakeReturnForClone
                                                 (getsegmentfakeretclone);
+    PrepareOpenFile();
+
     MockRequestScheduler* mockschuler = new MockRequestScheduler;
     mockschuler->DelegateToFake();
 
     FileInstance* fileinstance2 = new FileInstance();
     userinfo.owner = "cloneuser-test2";
     userinfo.password = "12345";
-    mdsclient_.Initialize(fopt.metaServerOpt);
-    fileinstance2->Initialize("/clonesource", &mdsclient_, userinfo, fopt);
+    mdsclient_->Initialize(fopt.metaServerOpt);
+    fileinstance2->Initialize("/clonesource", mdsclient_, userinfo, OpenFlags{},
+                              fopt);
+    ASSERT_EQ(LIBCURVE_ERROR::OK, fileinstance2->Open());
 
     MockRequestScheduler* mockschuler2 = new MockRequestScheduler;
     mockschuler2->DelegateToFake();
@@ -1451,7 +1456,7 @@ TEST_F(IOTrackerSplitorTest, AsyncStartReadNotAllocateSegmentFromOrigin) {
 
     ioreadflag = false;
     char* data = static_cast<char*>(aioctx.buf);
-    iomana->AioRead(&aioctx, &mdsclient_, UserDataType::RawBuffer);
+    iomana->AioRead(&aioctx, mdsclient_.get(), UserDataType::RawBuffer);
 
     {
         std::unique_lock<std::mutex> lk(readmtx);

@@ -207,6 +207,7 @@ void BRaftCliServiceImpl::transfer_leader(
     const TransferLeaderRequest *request,
     TransferLeaderResponse *response,
     ::google::protobuf::Closure *done) {
+    (void)response;
     brpc::Controller *cntl = (brpc::Controller *) controller;
     brpc::ClosureGuard done_guard(done);
     scoped_refptr<braft::NodeImpl> node;
@@ -231,14 +232,5 @@ void BRaftCliServiceImpl::transfer_leader(
     }
 }
 
-static void snapshot_returned(brpc::Controller* cntl,
-                              scoped_refptr<braft::NodeImpl> node,
-                              ::google::protobuf::Closure* done,
-                              const butil::Status& st) {
-    brpc::ClosureGuard done_guard(done);
-    if (!st.ok()) {
-        cntl->SetFailed(st.error_code(), "%s", st.error_cstr());
-    }
-}
 }  // namespace chunkserver
 }  // namespace curve

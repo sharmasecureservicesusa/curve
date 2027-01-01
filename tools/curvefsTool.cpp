@@ -20,22 +20,13 @@
  * Author: xuchaojie
  */
 
-#include <gflags/gflags.h>
-#include <glog/logging.h>
-#include <brpc/server.h>
-#include <brpc/channel.h>
-#include <butil/endpoint.h>
-#include <json/json.h>
+#include "tools/curvefsTool.h"
 
-#include <fstream>
-#include <map>
-#include <set>
-#include <list>
+#include <utility>
 
-#include "proto/topology.pb.h"
-#include "src/mds/common/mds_define.h"
-#include "src/common/string_util.h"
-#include "src/common/configuration.h"
+#include "src/common/namespace_define.h"
+
+using ::curve::common::kDefaultPoolsetName;
 
 DEFINE_string(mds_addr, "127.0.0.1:6666",
     "mds ip and port list, separated by \",\"");
@@ -79,106 +70,15 @@ const char kScatterWidth[] = "scatterwidth";
 const char kAllocStatus[] = "allocstatus";
 const char kAllocStatusAllow[] = "allow";
 const char kAllocStatusDeny[] = "deny";
+const char kPoolsets[] = "poolsets";
+const char kPoolsetName[] = "poolset";
+
 
 using ::curve::common::SplitString;
 
 namespace curve {
 namespace mds {
 namespace topology {
-
-struct CurveServerData {
-    std::string serverName;
-    std::string internalIp;
-    uint32_t internalPort;
-    std::string externalIp;
-    uint32_t externalPort;
-    std::string zoneName;
-    std::string physicalPoolName;
-};
-
-struct CurveLogicalPoolData {
-    std::string name;
-    std::string physicalPoolName;
-    curve::mds::topology::LogicalPoolType type;
-    AllocateStatus status;
-    uint32_t replicasNum;
-    uint64_t copysetNum;
-    uint32_t zoneNum;
-    uint32_t scatterwidth;
-};
-
-struct CurveZoneData {
-    std::string zoneName;
-    std::string physicalPoolName;
-    PoolIdType physicalPoolId;
-};
-
-struct CurvePhysicalPoolData {
-    std::string physicalPoolName;
-};
-
-class CurvefsTools {
- public:
-    CurvefsTools() {}
-    ~CurvefsTools() {}
-
-    int Init();
-
-    int HandleCreateLogicalPool();
-    int HandleBuildCluster();
-    int SetChunkServer();
-    int SetLogicalPool();
-
-    int GetMaxTry() {
-        return mdsAddressStr_.size();
-    }
-
-    int TryAnotherMdsAddress();
-
-    static const std::string clusterMapSeprator;
-
- private:
-    int ReadClusterMap();
-    int InitServerData();
-    int InitLogicalPoolData();
-    int ScanCluster();
-    int ScanLogicalPool();
-    int CreatePhysicalPool();
-    int CreateZone();
-    int CreateServer();
-
-    int ClearPhysicalPool();
-    int ClearZone();
-    int ClearServer();
-
-    int ListPhysicalPool(
-        std::list<PhysicalPoolInfo> *physicalPoolInfos);
-
-    int ListLogicalPool(const std::string& phyPoolName,
-        std::list<LogicalPoolInfo> *logicalPoolInfos);
-
-    int AddListPoolZone(PoolIdType poolid,
-        std::list<ZoneInfo> *zoneInfos);
-
-    int AddListZoneServer(ZoneIdType zoneid,
-        std::list<ServerInfo> *serverInfos);
-
- private:
-    std::list<CurveServerData> serverDatas;
-    std::list<CurveLogicalPoolData> lgPoolDatas;
-    std::list<CurvePhysicalPoolData> physicalPoolToAdd;
-    std::list<CurveZoneData> zoneToAdd;
-    std::list<CurveServerData> serverToAdd;
-
-    std::list<PoolIdType> physicalPoolToDel;
-    std::list<ZoneIdType> zoneToDel;
-    std::list<ServerIdType> serverToDel;
-
-    std::vector<std::string> mdsAddressStr_;
-    int mdsAddressIndex_;
-    brpc::Channel channel_;
-    Json::Value clusterMap_;
-};
 
 const std::string CurvefsTools::clusterMapSeprator = " ";  // NOLINT
 
@@ -195,18 +95,17 @@ void UpdateFlagsFromConf(curve::common::Configuration* conf) {
 }
 
 int CurvefsTools::Init() {
-    std::string confPath = FLAGS_confPath.c_str();
     curve::common::Configuration conf;
-    conf.SetConfigPath(confPath);
+    conf.SetConfigPath(FLAGS_confPath);
     UpdateFlagsFromConf(&conf);
     SplitString(FLAGS_mds_addr, ",", &mdsAddressStr_);
-    if (mdsAddressStr_.size() <= 0) {
-        LOG(ERROR) << "no avaliable mds address.";
+    if (mdsAddressStr_.empty()) {
+        LOG(ERROR) << "no available mds address.";
         return kRetCodeCommonErr;
     }
 
-     for (auto addr : mdsAddressStr_) {
-        butil::EndPoint endpt;
+    butil::EndPoint endpt;
+    for (const auto& addr : mdsAddressStr_) {
         if (butil::str2endpoint(addr.c_str(), &endpt) < 0) {
             LOG(ERROR) << "Invalid sub mds ip:port provided: " << addr;
             return kRetCodeCommonErr;
@@ -218,7 +117,7 @@ int CurvefsTools::Init() {
 
 int CurvefsTools::TryAnotherMdsAddress() {
     if (mdsAddressStr_.size() == 0) {
-        LOG(ERROR) << "no avaliable mds address.";
+        LOG(ERROR) << "no available mds address.";
         return kRetCodeCommonErr;
     }
     mdsAddressIndex_ = (mdsAddressIndex_ + 1) % mdsAddressStr_.size();
@@ -233,16 +132,28 @@ int CurvefsTools::TryAnotherMdsAddress() {
     return ret;
 }
 
+int CurvefsTools::DealFailedRet(int ret, std::string operation) {
+    if (kRetCodeRedirectMds == ret) {
+        LOG(WARNING) << operation << " fail on mds: "
+                   << mdsAddressStr_[mdsAddressIndex_];
+    } else {
+        LOG(ERROR) << operation << " fail.";
+    }
+    return ret;
+}
+
 int CurvefsTools::HandleCreateLogicalPool() {
     int ret = ReadClusterMap();
     if (ret < 0) {
-        LOG(ERROR) << "read cluster map fail";
-        return ret;
+        return DealFailedRet(ret, "read cluster map");
     }
     ret = InitLogicalPoolData();
     if (ret < 0) {
-        LOG(ERROR) << "init logical pool data fail";
-        return ret;
+        return DealFailedRet(ret, "init logical pool data");
+    }
+    ret = ScanLogicalPool();
+    if (ret < 0) {
+        return DealFailedRet(ret, "scan logical pool");
     }
     for (const auto& lgPool : lgPoolDatas) {
         TopologyService_Stub stub(&channel_);
@@ -297,8 +208,8 @@ int CurvefsTools::HandleCreateLogicalPool() {
 }
 
 int CurvefsTools::ScanLogicalPool() {
-    // get all phsicalpool and compare
-    // 去重
+    // get all logicalpool and compare
+    // De-duplication
     std::set<std::string> phyPools;
     for (const auto& lgPool : lgPoolDatas) {
         phyPools.insert(lgPool.physicalPoolName);
@@ -311,11 +222,11 @@ int CurvefsTools::ScanLogicalPool() {
         }
         for (auto it = logicalPoolInfos.begin();
             it != logicalPoolInfos.end();) {
-            auto ix = std::find_if(lgPoolDatas.begin(),
-                lgPoolDatas.end(),
-                [it] (CurveLogicalPoolData& data) {
-                    return data.name == it->logicalpoolname();
-                });
+            auto ix =
+                std::find_if(lgPoolDatas.begin(), lgPoolDatas.end(),
+                             [it](const CurveLogicalPoolData& data) {
+                                 return data.name == it->logicalpoolname();
+                             });
             if (ix != lgPoolDatas.end()) {
                 lgPoolDatas.erase(ix);
                 it++;
@@ -351,55 +262,58 @@ int CurvefsTools::ListLogicalPool(const std::string& phyPoolName,
 int CurvefsTools::HandleBuildCluster() {
     int ret = ReadClusterMap();
     if (ret < 0) {
-        LOG(ERROR) << "read cluster map fail";
-        return ret;
+        return DealFailedRet(ret, "read cluster map");
+    }
+    ret = InitPoolsetData();
+    if (ret < 0) {
+        return DealFailedRet(ret, "init poolset data");
     }
     ret = InitServerData();
     if (ret < 0) {
-        LOG(ERROR) << "init server data fail";
-        return ret;
+        return DealFailedRet(ret, "init server data");
     }
     ret = ScanCluster();
     if (ret < 0) {
-        LOG(ERROR) << "scan cluster fail";
-        return ret;
+        return DealFailedRet(ret, "scan cluster");
     }
     ret = ClearServer();
     if (ret < 0) {
-        LOG(ERROR) << "clear server fail.";
-        return ret;
+        return DealFailedRet(ret, "clear server");
     }
     ret = ClearZone();
     if (ret < 0) {
-        LOG(ERROR) << "clear zone fail.";
-        return ret;
+        return DealFailedRet(ret, "clear zone");
     }
     ret = ClearPhysicalPool();
     if (ret < 0) {
-        LOG(ERROR) << "clear physicalpool fail.";
-        return ret;
+        return DealFailedRet(ret, "clear physicalpool");
+    }
+    ret = ClearPoolset();
+    if (ret < 0) {
+        return DealFailedRet(ret, "clear poolset");
+    }
+    ret = CreatePoolset();
+    if (ret < 0) {
+        return DealFailedRet(ret, "create Poolset");
     }
     ret = CreatePhysicalPool();
     if (ret < 0) {
-        LOG(ERROR) << "create physicalpool fail.";
-        return ret;
+        return DealFailedRet(ret, "create physicalpool");
     }
     ret = CreateZone();
     if (ret < 0) {
-        LOG(ERROR) << "create zone fail.";
-        return ret;
+        return DealFailedRet(ret, "create zone");
     }
     ret = CreateServer();
     if (ret < 0) {
-        LOG(ERROR) << "create server fail.";
-        return ret;
+        return DealFailedRet(ret, "create server");
     }
     return ret;
 }
 
+
 int CurvefsTools::ReadClusterMap() {
-    std::ifstream fin;
-    fin.open(FLAGS_cluster_map.c_str(), std::ios::in);
+    std::ifstream fin(FLAGS_cluster_map);
     if (fin.is_open()) {
         Json::CharReaderBuilder reader;
         JSONCPP_STRING errs;
@@ -417,13 +331,40 @@ int CurvefsTools::ReadClusterMap() {
     }
     return 0;
 }
+int CurvefsTools::InitPoolsetData() {
+    if (clusterMap_[kPoolsets].isNull()) {
+        return 0;
+    }
+
+    for (const auto& poolset : clusterMap_[kPoolsets]) {
+        CurvePoolsetData poolsetData;
+        if (!poolset[kName].isString()) {
+            LOG(ERROR) <<"poolset name must be string" <<  poolset[kName];
+            return -1;
+        }
+        poolsetData.name = poolset[kName].asString();
+
+        if (!poolset[kType].isString()) {
+            LOG(ERROR) << "poolset type must be string";
+            return -1;
+        }
+        poolsetData.type = poolset[kType].asString();
+        if (poolsetData.type.empty()) {
+            LOG(ERROR) << "poolset type must not empty";
+            return -1;
+        }
+
+        poolsetDatas.emplace_back(std::move(poolsetData));
+    }
+    return 0;
+}
 
 int CurvefsTools::InitServerData() {
     if (clusterMap_[kServers].isNull()) {
         LOG(ERROR) << "No servers in cluster map";
         return -1;
     }
-    for (const auto server : clusterMap_[kServers]) {
+    for (const auto &server : clusterMap_[kServers]) {
         CurveServerData serverData;
         if (!server[kName].isString()) {
             LOG(ERROR) << "server name must be string";
@@ -455,12 +396,24 @@ int CurvefsTools::InitServerData() {
             return -1;
         }
         serverData.zoneName = server[kZone].asString();
+
         if (!server[kPhysicalPool].isString()) {
             LOG(ERROR) << "server physicalpool must be string";
             return -1;
         }
         serverData.physicalPoolName = server[kPhysicalPool].asString();
-        serverDatas.emplace_back(serverData);
+
+        if (!server.isMember(kPoolsetName)) {
+            serverData.poolsetName = kDefaultPoolsetName;
+        } else if (server[kPoolsetName].isString()) {
+            serverData.poolsetName = server[kPoolsetName].asString();
+        } else {
+            LOG(ERROR) << "server poolsetName must be string, poolsetName is "
+                       << server[kPoolsetName];
+            return -1;
+        }
+
+        serverDatas.emplace_back(std::move(serverData));
     }
     return 0;
 }
@@ -470,7 +423,7 @@ int CurvefsTools::InitLogicalPoolData() {
         LOG(ERROR) << "No servers in cluster map";
         return -1;
     }
-    for (const auto lgPool : clusterMap_[kLogicalPools]) {
+    for (const auto &lgPool : clusterMap_[kLogicalPools]) {
         CurveLogicalPoolData lgPoolData;
         if (!lgPool[kName].isString()) {
             LOG(ERROR) << "logicalpool name must be string";
@@ -526,6 +479,37 @@ int CurvefsTools::InitLogicalPoolData() {
     return 0;
 }
 
+int CurvefsTools::ListPoolset(std::list<PoolsetInfo>* poolsetInfos) {
+    TopologyService_Stub stub(&channel_);
+    ListPoolsetRequest request;
+    ListPoolsetResponse response;
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(FLAGS_rpcTimeOutMs);
+    cntl.set_log_id(1);
+
+    LOG(INFO) << "ListPoolset send request: " << request.DebugString();
+
+    stub.ListPoolset(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        return kRetCodeRedirectMds;
+    }
+    if (response.statuscode() != kTopoErrCodeSuccess) {
+        LOG(ERROR) << "ListPoolset Rpc response fail. "
+                   << "Message is :"
+                   << response.DebugString();
+        return response.statuscode();
+    } else {
+        LOG(INFO) << "Received ListPoolset Rpc response success, "
+                  << response.DebugString();
+    }
+
+    for (int i = 0; i < response.poolsetinfos_size(); i++) {
+        poolsetInfos->push_back(response.poolsetinfos(i));
+    }
+    return 0;
+}
+
 int CurvefsTools::ListPhysicalPool(
     std::list<PhysicalPoolInfo> *physicalPoolInfos) {
     TopologyService_Stub stub(&channel_);
@@ -561,6 +545,43 @@ int CurvefsTools::ListPhysicalPool(
             i++) {
         physicalPoolInfos->push_back(
             response.physicalpoolinfos(i));
+    }
+    return 0;
+}
+
+int CurvefsTools::ListPhysicalPoolsInPoolset(PoolsetIdType poolsetid,
+    std::list<PhysicalPoolInfo> *physicalPoolInfos) {
+    TopologyService_Stub stub(&channel_);
+    ListPhysicalPoolsInPoolsetRequest request;
+    ListPhysicalPoolResponse response;
+    request.add_poolsetid(poolsetid);
+
+    brpc::Controller cntl;
+    cntl.set_timeout_ms(FLAGS_rpcTimeOutMs);
+    cntl.set_log_id(1);
+
+    LOG(INFO) << "ListPhysicalPoolsInPoolset, send request: "
+              << request.DebugString();
+
+    stub.ListPhysicalPoolsInPoolset(&cntl, &request, &response, nullptr);
+
+    if (cntl.Failed()) {
+        return kRetCodeRedirectMds;
+    }
+    if (response.statuscode() != kTopoErrCodeSuccess) {
+        LOG(ERROR) << "ListPhysicalPoolsInPoolset Rpc response fail. "
+                   << "Message is :"
+                   << response.DebugString()
+                   << " , poolsetid = "
+                   << poolsetid;
+        return response.statuscode();
+    } else {
+        LOG(INFO) << "Received ListPhyPoolsInPoolset Rpc resp success,"
+                  << response.DebugString();
+    }
+
+    for (int i = 0; i < response.physicalpoolinfos_size(); i++) {
+        physicalPoolInfos->push_back(response.physicalpoolinfos(i));
     }
     return 0;
 }
@@ -639,46 +660,100 @@ int CurvefsTools::AddListZoneServer(ZoneIdType zoneid,
 }
 
 int CurvefsTools::ScanCluster() {
+    // get all poolsets and compare
+    // De-duplication
+    for (const auto& poolset : poolsetDatas) {
+        if (std::find_if(poolsetToAdd.begin(), poolsetToAdd.end(),
+                         [poolset](const CurvePoolsetData& data) {
+                             return data.name == poolset.name;
+                         }) != poolsetToAdd.end()) {
+            continue;
+        }
+        poolsetToAdd.push_back(poolset);
+    }
+
+    std::list<PoolsetInfo> poolsetInfos;
+    int ret = ListPoolset(&poolsetInfos);
+    if (ret < 0) {
+        return ret;
+    }
+
+    for (auto it = poolsetInfos.begin(); it != poolsetInfos.end();) {
+        if (it->poolsetname() == kDefaultPoolsetName) {
+            ++it;
+            continue;
+        }
+
+        auto ix = std::find_if(poolsetToAdd.begin(), poolsetToAdd.end(),
+                               [it](const CurvePoolsetData& data) {
+                                   return data.name == it->poolsetname();
+                               });
+        if (ix != poolsetToAdd.end()) {
+            poolsetToAdd.erase(ix);
+            it++;
+        } else {
+            poolsetToDel.push_back(it->poolsetid());
+            it = poolsetInfos.erase(it);
+        }
+    }
+
     // get all phsicalpool and compare
-    // 去重
+    // De-duplication
     for (auto server : serverDatas) {
         if (std::find_if(physicalPoolToAdd.begin(),
             physicalPoolToAdd.end(),
             [server](CurvePhysicalPoolData& data) {
-            return data.physicalPoolName ==
-            server.physicalPoolName;
+            return data.physicalPoolName == server.physicalPoolName;
         }) != physicalPoolToAdd.end()) {
             continue;
         }
         CurvePhysicalPoolData poolData;
         poolData.physicalPoolName = server.physicalPoolName;
+        poolData.poolsetName = server.poolsetName.empty() ? kDefaultPoolsetName
+                                                          : server.poolsetName;
         physicalPoolToAdd.push_back(poolData);
     }
 
     std::list<PhysicalPoolInfo> physicalPoolInfos;
-    int ret = ListPhysicalPool(&physicalPoolInfos);
-    if (ret < 0) {
-        return ret;
+    for (auto poolsetid : poolsetToDel) {
+        ret = ListPhysicalPoolsInPoolset(poolsetid, &physicalPoolInfos);
+        if (ret < 0) {
+            return ret;
+        }
     }
 
-    for (auto it = physicalPoolInfos.begin();
-            it != physicalPoolInfos.end();) {
-            auto ix = std::find_if(physicalPoolToAdd.begin(),
-                physicalPoolToAdd.end(),
-                [it] (CurvePhysicalPoolData& data) {
-                    return data.physicalPoolName == it->physicalpoolname();
+    for (auto phyPoolinfo : physicalPoolInfos) {
+        physicalPoolToDel.push_back(phyPoolinfo.physicalpoolid());
+    }
+
+    physicalPoolInfos.clear();
+
+    for (auto it = poolsetInfos.begin(); it != poolsetInfos.end(); it++) {
+        PoolsetIdType poolsetid = it->poolsetid();
+        ret = ListPhysicalPoolsInPoolset(poolsetid, &physicalPoolInfos);
+        if (ret < 0) {
+            return ret;
+        }
+    }
+
+    for (auto it = physicalPoolInfos.begin(); it != physicalPoolInfos.end();) {
+        auto ix = std::find_if(
+                physicalPoolToAdd.begin(), physicalPoolToAdd.end(),
+                [it](const CurvePhysicalPoolData& data) {
+                    return (data.poolsetName == it->poolsetname()) &&
+                           (data.physicalPoolName == it->physicalpoolname());
                 });
-            if (ix != physicalPoolToAdd.end()) {
-                physicalPoolToAdd.erase(ix);
-                it++;
-            } else {
-                physicalPoolToDel.push_back(it->physicalpoolid());
-                it = physicalPoolInfos.erase(it);
-            }
+        if (ix != physicalPoolToAdd.end()) {
+            physicalPoolToAdd.erase(ix);
+            it++;
+        } else {
+            physicalPoolToDel.push_back(it->physicalpoolid());
+            it = physicalPoolInfos.erase(it);
+        }
     }
 
     // get zone and compare
-    // 去重
+    // De-duplication
     for (auto server : serverDatas) {
         if (std::find_if(zoneToAdd.begin(),
             zoneToAdd.end(),
@@ -721,9 +796,9 @@ int CurvefsTools::ScanCluster() {
 
     for (auto it = zoneInfos.begin();
             it != zoneInfos.end();) {
-        auto ix = std::find_if(zoneToAdd.begin(),
-            zoneToAdd.end(),
-            [it] (CurveZoneData &data) {
+        auto ix = std::find_if(
+            zoneToAdd.begin(), zoneToAdd.end(),
+            [it](const CurveZoneData& data) {
                 return (data.physicalPoolName ==
                     it->physicalpoolname()) &&
                        (data.zoneName ==
@@ -739,7 +814,7 @@ int CurvefsTools::ScanCluster() {
     }
 
     // get server and compare
-    // 去重
+    // De-duplication
     for (auto server : serverDatas) {
         if (std::find_if(serverToAdd.begin(),
             serverToAdd.end(),
@@ -781,13 +856,14 @@ int CurvefsTools::ScanCluster() {
     for (auto it = serverInfos.begin();
             it != serverInfos.end();
             it++) {
-        auto ix = std::find_if(serverToAdd.begin(),
-            serverToAdd.end(),
-            [it] (CurveServerData &data) {
+        auto ix =
+            std::find_if(
+                serverToAdd.begin(), serverToAdd.end(),
+                [it](const CurveServerData& data) {
                     return (data.serverName == it->hostname()) &&
                     (data.zoneName == it->zonename()) &&
                     (data.physicalPoolName == it->physicalpoolname());
-            });
+                });
         if (ix != serverToAdd.end()) {
             serverToAdd.erase(ix);
         } else {
@@ -798,12 +874,57 @@ int CurvefsTools::ScanCluster() {
     return 0;
 }
 
+int CurvefsTools::CreatePoolset() {
+    TopologyService_Stub stub(&channel_);
+    for (const auto& it : poolsetToAdd) {
+        if (it.name == kDefaultPoolsetName) {
+            continue;
+        }
+
+        PoolsetRequest request;
+        request.set_poolsetname(it.name);
+        request.set_type(it.type);
+        request.set_desc("");
+
+        PoolsetResponse response;
+
+        brpc::Controller cntl;
+        cntl.set_max_retry(0);
+        cntl.set_timeout_ms(FLAGS_rpcTimeOutMs);
+        cntl.set_log_id(1);
+
+        LOG(INFO) << "CreatePoolset, send request: "
+                  << request.DebugString();
+
+        stub.CreatePoolset(&cntl, &request, &response, nullptr);
+
+        if (cntl.Failed()) {
+            LOG(WARNING) << "send rpc get cntl Failed, error context:"
+                       << cntl.ErrorText();
+            return kRetCodeRedirectMds;
+        }
+        if (response.statuscode() != kTopoErrCodeSuccess) {
+            LOG(ERROR) << "CreatePoolset Rpc response fail. "
+                       << "Message is :"
+                       << response.DebugString()
+                       << " , poolsetName ="
+                       << it.name;
+            return response.statuscode();
+        } else {
+            LOG(INFO) << "Received CreatePoolset response success, "
+                      << response.DebugString();
+        }
+    }
+    return 0;
+}
+
 int CurvefsTools::CreatePhysicalPool() {
     TopologyService_Stub stub(&channel_);
     for (auto it : physicalPoolToAdd) {
         PhysicalPoolRequest request;
         request.set_physicalpoolname(it.physicalPoolName);
         request.set_desc("");
+        request.set_poolsetname(it.poolsetName);
 
         PhysicalPoolResponse response;
 
@@ -893,6 +1014,7 @@ int CurvefsTools::CreateServer() {
         request.set_externalport(it.externalPort);
         request.set_zonename(it.zoneName);
         request.set_physicalpoolname(it.physicalPoolName);
+        request.set_poolsetname(it.poolsetName);
         request.set_desc("");
 
         ServerRegistResponse response;
@@ -979,6 +1101,46 @@ int CurvefsTools::ClearPhysicalPool() {
     return 0;
 }
 
+int CurvefsTools::ClearPoolset() {
+    TopologyService_Stub stub(&channel_);
+    for (const auto& it : poolsetToDel) {
+        PoolsetRequest request;
+        request.set_poolsetid(it);
+
+        PoolsetResponse response;
+
+        brpc::Controller cntl;
+        cntl.set_max_retry(0);
+        cntl.set_timeout_ms(FLAGS_rpcTimeOutMs);
+        cntl.set_log_id(1);
+
+        LOG(INFO) << "DeletePoolset, send request: " << request.DebugString();
+
+        stub.DeletePoolset(&cntl, &request, &response, nullptr);
+
+        if (cntl.ErrorCode() == EHOSTDOWN ||
+            cntl.ErrorCode() == brpc::ELOGOFF) {
+            return kRetCodeRedirectMds;
+        } else if (cntl.Failed()) {
+            LOG(ERROR) << "DeletePoolset, errcode = " << response.statuscode()
+                       << ", error content:" << cntl.ErrorText()
+                       << " , PoolsetId = " << it;
+            return kRetCodeCommonErr;
+        } else if (response.statuscode() != kTopoErrCodeSuccess &&
+                   response.statuscode() !=
+                           kTopoErrCodeCannotDeleteDefaultPoolset) {
+            LOG(ERROR) << "DeletePoolset Rpc response fail. "
+                       << "Message is :" << response.DebugString()
+                       << " , PoolsetId = " << it;
+            return response.statuscode();
+        } else {
+            LOG(INFO) << "Received DeletePoolset Rpc success, "
+                      << response.DebugString();
+        }
+    }
+    return 0;
+}
+
 int CurvefsTools::ClearZone() {
     TopologyService_Stub stub(&channel_);
     for (auto it : zoneToDel) {
@@ -1007,10 +1169,7 @@ int CurvefsTools::ClearZone() {
                        << " , zoneId = "
                        << it;
             return kRetCodeCommonErr;
-        } else {
-            break;
-        }
-        if (response.statuscode() != kTopoErrCodeSuccess) {
+        } else if (response.statuscode() != kTopoErrCodeSuccess) {
             LOG(ERROR) << "DeleteZone Rpc response fail. "
                        << "Message is :"
                        << response.DebugString()
@@ -1118,6 +1277,39 @@ int CurvefsTools::SetChunkServer() {
     return 0;
 }
 
+int CurvefsTools::ScanPoolset() {
+    for (const auto& poolset : poolsetDatas) {
+        if (std::find_if(poolsetToAdd.begin(), poolsetToAdd.end(),
+                         [poolset](CurvePoolsetData& data) {
+                             return data.name == poolset.name;
+                         }) != poolsetToAdd.end()) {
+            continue;
+        }
+        // CurvePoolsetData poolsetData;
+        // poolsetData.name = poolset.;
+        poolsetToAdd.push_back(poolset);
+    }
+    std::list<PoolsetInfo> poolsetInfos;
+    int ret = ListPoolset(&poolsetInfos);
+    if (ret < 0) {
+        return ret;
+    }
+    for (auto it = poolsetInfos.begin(); it != poolsetInfos.end();) {
+        auto ix = std::find_if(poolsetToAdd.begin(), poolsetToAdd.end(),
+                               [it](const CurvePoolsetData& data) {
+                                   return data.name == it->poolsetname();
+                               });
+        if (ix != poolsetToAdd.end()) {
+            poolsetToAdd.erase(ix);
+            it++;
+        } else {
+            poolsetToDel.push_back(static_cast<PoolsetIdType>(it->poolsetid()));
+            it = poolsetInfos.erase(it);
+        }
+    }
+    return 0;
+}
+
 int CurvefsTools::SetLogicalPool() {
     SetLogicalPoolRequest request;
     request.set_logicalpoolid(FLAGS_logicalpool_id);
@@ -1219,5 +1411,3 @@ int main(int argc, char **argv) {
 
     return ret;
 }
-
-

@@ -24,6 +24,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <utility>
 #include "src/mds/nameserver2/curvefs.h"
 #include "src/mds/nameserver2/file_lock.h"
 #include "src/common/string_util.h"
@@ -45,18 +46,16 @@ void NameSpaceService::CreateFile(::google::protobuf::RpcController* controller,
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-            << ", CreateFile request path is invalid, filename = "
-            << request->filename()
-            << ", filetype = " << request->filetype()
-            << ", filelength = " << request->filelength();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", CreateFile request path is invalid, filename = "
+                     << request->filename()
+                     << ", filetype = " << request->filetype()
+                     << ", filelength = " << request->filelength();
         return;
     }
 
     LOG(INFO) << "logid = " << cntl->log_id()
-        << ", CreateFile request, filename = " << request->filename()
-        << ", filetype = " << request->filetype()
-        << ", filelength = " << request->filelength();
+              << ", CreateFile request: " << request->ShortDebugString();
 
     FileWriteLockGuard guard(fileLockManager_, request->filename());
 
@@ -84,9 +83,9 @@ void NameSpaceService::CreateFile(::google::protobuf::RpcController* controller,
         return;
     }
 
-    retCode = kCurveFS.CreateFile(request->filename(), request->owner(),
-            request->filetype(), request->filelength(), request->stripeunit(),
-                                              request->stripecount());
+    retCode = kCurveFS.CreateFile(request->filename(), request->poolset(),
+            request->owner(), request->filetype(), request->filelength(),
+            request->stripeunit(), request->stripecount());
     if (retCode != StatusCode::kOK)  {
         response->set_statuscode(retCode);
         // TODO(hzsunjianliang): check if we should really print error here
@@ -124,9 +123,9 @@ void NameSpaceService::DeleteFile(::google::protobuf::RpcController* controller,
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-            << ", DeleteFile request path is invalid, filename = "
-            << request->filename();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", DeleteFile request path is invalid, filename = "
+                     << request->filename();
         return;
     }
 
@@ -208,9 +207,9 @@ void NameSpaceService::RecoverFile(
     // check the filename is valid
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-            << ", RecoverFile request path is invalid, filename = "
-            << request->filename();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", RecoverFile request path is invalid, filename = "
+                     << request->filename();
         return;
     }
 
@@ -336,14 +335,15 @@ void NameSpaceService::GetFileInfo(
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-            << ", GetFileInfo request path is invalid, filename = "
-            << request->filename();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", GetFileInfo request path is invalid, filename = "
+                     << request->filename();
         return;
     }
 
-    LOG(INFO) << "logid = " << cntl->log_id()
-        << ", GetFileInfo request, filename = " << request->filename();
+    LOG_EVERY_SECOND(INFO) << "logid = " << cntl->log_id()
+                           << ", GetFileInfo request, filename = "
+                           << request->filename();
 
     FileReadLockGuard guard(fileLockManager_, request->filename());
 
@@ -409,11 +409,11 @@ void NameSpaceService::GetOrAllocateSegment(
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
+        LOG(WARNING)
+            << "logid = " << cntl->log_id()
             << ", GetOrAllocateSegment request path is invalid, filename = "
-            << request->filename()
-            << ", offset = " << request->offset() << ", allocateTag = "
-            << request->allocateifnotexist();
+            << request->filename() << ", offset = " << request->offset()
+            << ", allocateTag = " << request->allocateifnotexist();
         return;
     }
 
@@ -446,6 +446,25 @@ void NameSpaceService::GetOrAllocateSegment(
                 << ", statusCode = " << retCode;
         }
         return;
+    }
+
+    if (request->allocateifnotexist() && request->has_epoch()) {
+        retCode = kCurveFS.CheckEpoch(request->filename(), request->epoch());
+        if (retCode != StatusCode::kOK) {
+            response->set_statuscode(retCode);
+            if (google::ERROR != GetMdsLogLevel(retCode)) {
+                LOG(WARNING) << "logid = " << cntl->log_id()
+                    << ", CheckEpoch fail, filename = " <<  request->filename()
+                    << ", epoch = " << request->epoch()
+                    << ", statusCode = " << retCode;
+            } else {
+                LOG(ERROR) << "logid = " << cntl->log_id()
+                    << ", CheckEpoch fail, filename = " <<  request->filename()
+                    << ", epoch = " << request->epoch()
+                    << ", statusCode = " << retCode;
+            }
+            return;
+        }
     }
 
     retCode = kCurveFS.GetOrAllocateSegment(request->filename(),
@@ -486,6 +505,85 @@ void NameSpaceService::GetOrAllocateSegment(
     return;
 }
 
+void NameSpaceService::DeAllocateSegment(
+    ::google::protobuf::RpcController* controller,
+    const ::curve::mds::DeAllocateSegmentRequest* request,
+    ::curve::mds::DeAllocateSegmentResponse* response,
+    ::google::protobuf::Closure* done) {
+    brpc::ClosureGuard doneGuard(done);
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(controller);
+    butil::Timer timer;
+    timer.start();
+
+    if (!isPathValid(request->filename())) {
+        response->set_statuscode(StatusCode::kParaError);
+        LOG(ERROR) << "logid = " << cntl->log_id()
+                   << ", DeAllocateSegment request path is invalid, "
+                   << request->ShortDebugString();
+        return;
+    }
+
+    LOG(INFO) << "logid = " << cntl->log_id() << ", DeAllocateSegment request, "
+              << request->ShortDebugString();
+
+    FileWriteLockGuard guard(fileLockManager_, request->filename());
+
+    std::string signature;
+    if (request->has_signature()) {
+        signature = request->signature();
+    }
+
+    StatusCode retCode;
+    retCode = kCurveFS.CheckFileOwner(request->filename(), request->owner(),
+                                      signature, request->date());
+    if (retCode != StatusCode::kOK) {
+        response->set_statuscode(retCode);
+        if (google::ERROR != GetMdsLogLevel(retCode)) {
+            LOG(WARNING) << "logid = " << cntl->log_id()
+                         << ", DeAllocateSegment CheckFileOwner fail, "
+                         << request->ShortDebugString()
+                         << ", retCode = " << retCode;
+        } else {
+            LOG(ERROR) << "logid = " << cntl->log_id()
+                       << ", DeAllocateSegment CheckFileOwner fail, "
+                       << request->ShortDebugString()
+                       << ", retCode = " << retCode;
+        }
+
+        return;
+    }
+
+    retCode =
+        kCurveFS.DeAllocateSegment(request->filename(), request->offset());
+
+    timer.stop();
+    if (retCode != StatusCode::kOK) {
+        response->set_statuscode(retCode);
+        if (google::ERROR != GetMdsLogLevel(retCode)) {
+            LOG(WARNING) << "logid = " << cntl->log_id()
+                         << ", DeAllocateSegment fail, "
+                         << request->ShortDebugString()
+                         << ", statusCode = " << retCode
+                         << ", StatusCode_Name = " << StatusCode_Name(retCode)
+                         << ", cost " << timer.m_elapsed(0.0) << " ms";
+        } else {
+            LOG(ERROR) << "logid = " << cntl->log_id()
+                       << ", DeAllocateSegment fail, "
+                       << request->ShortDebugString()
+                       << ", statusCode = " << retCode
+                       << ", StatusCode_Name = " << StatusCode_Name(retCode)
+                       << ", cost " << timer.m_elapsed(0.0) << " ms";
+        }
+    } else {
+        response->set_statuscode(StatusCode::kOK);
+        LOG(INFO) << "logid = " << cntl->log_id() << ", DeAllocateSegment ok, "
+                  << request->ShortDebugString() << ", cost "
+                  << timer.m_elapsed(0.0) << " ms";
+    }
+
+    return;
+}
+
 void NameSpaceService::RenameFile(::google::protobuf::RpcController* controller,
                          const ::curve::mds::RenameFileRequest* request,
                          ::curve::mds::RenameFileResponse* response,
@@ -501,10 +599,10 @@ void NameSpaceService::RenameFile(::google::protobuf::RpcController* controller,
         || !isPathValid(request->newfilename())
         || !IsRenamePathValid(request->oldfilename(), request->newfilename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                    << ", RenameFile request path is invalid, oldfilename = "
-                    << request->oldfilename()
-                    << ", newfilename = " << request->newfilename();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", RenameFile request path is invalid, oldfilename = "
+                     << request->oldfilename()
+                     << ", newfilename = " << request->newfilename();
         return;
     }
 
@@ -612,10 +710,10 @@ void NameSpaceService::ExtendFile(::google::protobuf::RpcController* controller,
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                << ", ExtendFile request path is invalid, filename = "
-                << request->filename()
-                << ", newsize = " << request->newsize();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", ExtendFile request path is invalid, filename = "
+                     << request->filename()
+                     << ", newsize = " << request->newsize();
         return;
     }
 
@@ -692,10 +790,10 @@ void NameSpaceService::ChangeOwner(
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                << ", ChangeOwner request path is invalid, filename = "
-                << request->filename()
-                << ", newOwner = " << request->newowner();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", ChangeOwner request path is invalid, filename = "
+                     << request->filename()
+                     << ", newOwner = " << request->newowner();
         return;
     }
 
@@ -766,9 +864,9 @@ void NameSpaceService::ListDir(::google::protobuf::RpcController* controller,
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-            << ", ListDir request path is invalid, filename = "
-            << request->filename();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", ListDir request path is invalid, filename = "
+                     << request->filename();
         return;
     }
 
@@ -833,6 +931,84 @@ void NameSpaceService::ListDir(::google::protobuf::RpcController* controller,
     return;
 }
 
+void NameSpaceService::IncreaseFileEpoch(
+    ::google::protobuf::RpcController* controller,
+    const ::curve::mds::IncreaseFileEpochRequest* request,
+    ::curve::mds::IncreaseFileEpochResponse* response,
+    ::google::protobuf::Closure* done) {
+    brpc::ClosureGuard doneGuard(done);
+    brpc::Controller* cntl = static_cast<brpc::Controller*>(controller);
+    ExpiredTime expiredTime;
+
+    if (!isPathValid(request->filename())) {
+        response->set_statuscode(StatusCode::kParaError);
+        LOG(WARNING)
+            << "logid = " << cntl->log_id()
+            << ", IncreaseFileEpoch request path is invalid, filename = "
+            << request->filename();
+        return;
+    }
+
+    LOG(INFO) << "logid = " << cntl->log_id()
+        << ", IncreaseFileEpoch request, filename = " << request->filename();
+
+    FileReadLockGuard guard(fileLockManager_, request->filename());
+
+    std::string signature;
+    if (request->has_signature()) {
+        signature = request->signature();
+    }
+
+    StatusCode retCode;
+    retCode = kCurveFS.CheckFileOwner(request->filename(), request->owner(),
+                                      signature, request->date());
+    if (retCode != StatusCode::kOK) {
+        response->set_statuscode(retCode);
+        if (google::ERROR != GetMdsLogLevel(retCode)) {
+            LOG(WARNING) << "logid = " << cntl->log_id()
+                << ", CheckFileOwner fail, filename = " <<  request->filename()
+                << ", owner = " << request->owner()
+                << ", statusCode = " << retCode;
+        } else {
+            LOG(ERROR) << "logid = " << cntl->log_id()
+                << ", CheckFileOwner fail, filename = " <<  request->filename()
+                << ", owner = " << request->owner()
+                << ", statusCode = " << retCode;
+        }
+        return;
+    }
+
+    retCode = kCurveFS.IncreaseFileEpoch(request->filename(),
+        response->mutable_fileinfo(),
+        response->mutable_cslocs());
+    if (retCode != StatusCode::kOK)  {
+        response->set_statuscode(retCode);
+        if (google::ERROR != GetMdsLogLevel(retCode)) {
+            LOG(WARNING) << "logid = " << cntl->log_id()
+                << ", IncreaseFileEpoch fail, filename = "
+                <<  request->filename()
+                << ", statusCode = " << retCode
+                << ", StatusCode_Name = " << StatusCode_Name(retCode)
+                << ", cost " << expiredTime.ExpiredMs() << " ms";
+        } else {
+            LOG(ERROR) << "logid = " << cntl->log_id()
+                << ", IncreaseFileEpoch fail, filename = "
+                <<  request->filename()
+                << ", statusCode = " << retCode
+                << ", StatusCode_Name = " << StatusCode_Name(retCode)
+                << ", cost " << expiredTime.ExpiredMs() << " ms";
+        }
+        return;
+    } else {
+        response->set_statuscode(StatusCode::kOK);
+        LOG(INFO) << "logid = " << cntl->log_id()
+                  << ", IncreaseFileEpoch ok, filename = "
+                  << request->filename()
+                  << ", cost " << expiredTime.ExpiredMs() << " ms";
+    }
+    return;
+}
+
 void NameSpaceService::CreateSnapShot(
                         ::google::protobuf::RpcController* controller,
                        const ::curve::mds::CreateSnapShotRequest* request,
@@ -844,9 +1020,9 @@ void NameSpaceService::CreateSnapShot(
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                  << ", CreateSnapShot request path is invalid, filename = "
-                  << request->filename();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", CreateSnapShot request path is invalid, filename = "
+                     << request->filename();
         return;
     }
 
@@ -919,9 +1095,9 @@ void NameSpaceService::ListSnapShot(
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                  << ", CreateSnapShot request path is invalid, filename = "
-                  << request->filename();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", CreateSnapShot request path is invalid, filename = "
+                     << request->filename();
         return;
     }
 
@@ -1012,10 +1188,9 @@ void NameSpaceService::DeleteSnapShot(
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                << ", DeleteSnapShot request path is invalid, filename = "
-                << request->filename()
-                << ", seq = " << request->seq();
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", DeleteSnapShot request path is invalid, filename = "
+                     << request->filename() << ", seq = " << request->seq();
         return;
     }
 
@@ -1087,10 +1262,10 @@ void NameSpaceService::CheckSnapShotStatus(
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                << ", CheckSnapShotStatus request path is invalid, filename = "
-                << request->filename()
-                << ", seqnum" << request->seq();
+        LOG(WARNING)
+            << "logid = " << cntl->log_id()
+            << ", CheckSnapShotStatus request path is invalid, filename = "
+            << request->filename() << ", seqnum" << request->seq();
         return;
     }
 
@@ -1178,11 +1353,11 @@ void NameSpaceService::GetSnapShotFileSegment(
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-              << ", GetSnapShotFileSegment request path is invalid, filename = "
-              << request->filename()
-              << " offset = " << request->offset()
-              << ", seqnum = " << request->seqnum();
+        LOG(WARNING)
+            << "logid = " << cntl->log_id()
+            << ", GetSnapShotFileSegment request path is invalid, filename = "
+            << request->filename() << " offset = " << request->offset()
+            << ", seqnum = " << request->seqnum();
         return;
     }
 
@@ -1270,11 +1445,10 @@ void NameSpaceService::OpenFile(::google::protobuf::RpcController* controller,
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                << ", OpenFile request path is invalid, filename = "
-                << request->filename()
-                << ", clientip = " << clientIP
-                << ", clientport = " << clientPort;
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", OpenFile request path is invalid, filename = "
+                     << request->filename() << ", clientip = " << clientIP
+                     << ", clientport = " << clientPort;
         return;
     }
 
@@ -1375,12 +1549,12 @@ void NameSpaceService::CloseFile(::google::protobuf::RpcController* controller,
 
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                << ", CloseFile request path is invalid, filename = "
-                << request->filename()
-                << ", sessionid = " << request->sessionid()
-                << ", clientip = " << clientIP
-                << ", clientport = " << clientPort;
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", CloseFile request path is invalid, filename = "
+                     << request->filename()
+                     << ", sessionid = " << request->sessionid()
+                     << ", clientip = " << clientIP
+                     << ", clientport = " << clientPort;
         return;
     }
 
@@ -1416,7 +1590,10 @@ void NameSpaceService::CloseFile(::google::protobuf::RpcController* controller,
         return;
     }
 
-    retCode = kCurveFS.CloseFile(request->filename(), request->sessionid());
+    retCode = kCurveFS.CloseFile(
+        request->filename(), request->sessionid(),
+        request->has_clientip() ? request->clientip() : clientIP,
+        request->has_clientport() ? request->clientport() : kInvalidPort);
     if (retCode != StatusCode::kOK)  {
         response->set_statuscode(retCode);
         if (google::ERROR != GetMdsLogLevel(retCode)) {
@@ -1471,14 +1648,14 @@ void NameSpaceService::RefreshSession(
     if (!isPathValid(request->filename())) {
         response->set_statuscode(StatusCode::kParaError);
         response->set_sessionid(request->sessionid());
-        LOG(ERROR) << "logid = " << cntl->log_id()
-                << ", RefreshSession request path is invalid, filename = "
-                << request->filename()
-                << ", sessionid = " << request->sessionid()
-                << ", date = " << request->date()
-                << ", signature = " << request->signature()
-                << ", clientip = " << clientIP
-                << ", clientport = " << clientPort;
+        LOG(WARNING) << "logid = " << cntl->log_id()
+                     << ", RefreshSession request path is invalid, filename = "
+                     << request->filename()
+                     << ", sessionid = " << request->sessionid()
+                     << ", date = " << request->date()
+                     << ", signature = " << request->signature()
+                     << ", clientip = " << clientIP
+                     << ", clientport = " << clientPort;
         return;
     }
 
@@ -1505,14 +1682,18 @@ void NameSpaceService::RefreshSession(
         response->set_sessionid(request->sessionid());
         if (google::ERROR != GetMdsLogLevel(retCode)) {
             LOG(WARNING) << "logid = " << cntl->log_id()
-                << ", CheckFileOwner fail, filename = " <<  request->filename()
-                << ", owner = " << request->owner()
-                << ", statusCode = " << retCode;
+                         << ", CheckFileOwner fail, filename = "
+                         << request->filename()
+                         << ", owner = " << request->owner()
+                         << ", statusCode = " << retCode
+                         << ", remote side = " << cntl->remote_side();
         } else {
             LOG(ERROR) << "logid = " << cntl->log_id()
-                << ", CheckFileOwner fail, filename = " <<  request->filename()
-                << ", owner = " << request->owner()
-                << ", statusCode = " << retCode;
+                       << ", CheckFileOwner fail, filename = "
+                       << request->filename()
+                       << ", owner = " << request->owner()
+                       << ", statusCode = " << retCode
+                       << ", remote side = " << cntl->remote_side();
         }
         return;
     }
@@ -1669,6 +1850,7 @@ void NameSpaceService::CreateCloneFile(
                             request->chunksize(),
                             request->stripeunit(),
                             request->stripecount(),
+                            request->poolset(),
                             response->mutable_fileinfo(),
                             request->clonesource(),
                             request->filelength());
@@ -1895,9 +2077,9 @@ void NameSpaceService::FindFileMountPoint(
               << request->filename();
 
     StatusCode retCode;
-    std::unique_ptr<ClientInfo> clientInfo(new ClientInfo());
+    std::vector<ClientInfo> infos;
     retCode =
-        kCurveFS.FindFileMountPoint(request->filename(), clientInfo.get());
+        kCurveFS.FindFileMountPoint(request->filename(), &infos);
 
     if (retCode != StatusCode::kOK) {
         response->set_statuscode(retCode);
@@ -1908,13 +2090,14 @@ void NameSpaceService::FindFileMountPoint(
                    << ", cost " << expiredTime.ExpiredMs() << " ms";
         return;
     } else {
+        response->set_statuscode(StatusCode::kOK);
+        for (auto& info : infos) {
+            *response->add_clientinfo() = std::move(info);
+        }
         LOG(INFO) << "logid = " << cntl->log_id()
                   << ", FindFileMountPoint ok, fileName = "
-                  << request->filename() << ", client info = "
-                  << response->clientinfo().ShortDebugString()
-                  << ", cost " << expiredTime.ExpiredMs() << " ms";
-        response->set_statuscode(StatusCode::kOK);
-        response->set_allocated_clientinfo(clientInfo.release());
+                  << request->filename() << ", cost " << expiredTime.ExpiredMs()
+                  << " ms";
     }
     return;
 }
@@ -2052,6 +2235,8 @@ uint32_t GetMdsLogLevel(StatusCode code) {
         case StatusCode::kParaError:
         case StatusCode::kDeleteFileBeingCloned:
         case StatusCode::kFileUnderDeleting:
+        case StatusCode::kEpochTooOld:
+        case StatusCode::kOwnerAuthFail:
             return google::WARNING;
 
         default:

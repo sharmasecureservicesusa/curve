@@ -57,10 +57,17 @@ class TestTopologyChunkAllocator : public ::testing::Test {
                                                tokenGenerator_,
                                                storage_);
         TopologyOption option;
+        topoStat_ = std::make_shared<TopologyStatImpl>(topology_);
+        chunkFilePoolAllocHelp_ =
+                std::make_shared<ChunkFilePoolAllocHelp>();
+        chunkFilePoolAllocHelp_->UpdateChunkFilePoolAllocConfig(true, true, 15);
+        option.PoolUsagePercentLimit = 85;
         option.enableLogicalPoolStatus = true;
         allocStatistic_ = std::make_shared<MockAllocStatistic>();
         testObj_ = std::make_shared<TopologyChunkAllocatorImpl>(topology_,
         allocStatistic_,
+        topoStat_,
+        chunkFilePoolAllocHelp_,
         option);
     }
 
@@ -71,6 +78,18 @@ class TestTopologyChunkAllocator : public ::testing::Test {
         topology_ = nullptr;
         allocStatistic_ = nullptr;
         testObj_ = nullptr;
+    }
+
+    void PrepareAddPoolset(PoolsetIdType pid = 0x61,
+                           const std::string& name = "testPoolset",
+                           const std::string& type = "SSD",
+                           const std::string& desc = "descPoolset") {
+        Poolset poolset(pid, name, type, desc);
+        EXPECT_CALL(*storage_, StoragePoolset(_))
+            .WillOnce(Return(true));
+
+        int ret = topology_->AddPoolset(poolset);
+        ASSERT_EQ(kTopoErrCodeSuccess, ret);
     }
 
     void PrepareAddLogicalPool(PoolIdType id = 0x01,
@@ -89,6 +108,7 @@ class TestTopologyChunkAllocator : public ::testing::Test {
                 rap,
                 policy,
                 createTime,
+                true,
                 true);
 
         EXPECT_CALL(*storage_, StorageLogicalPool(_))
@@ -102,17 +122,20 @@ class TestTopologyChunkAllocator : public ::testing::Test {
 
     void PrepareAddPhysicalPool(PoolIdType id = 0x11,
                  const std::string &name = "testPhysicalPool",
+                 PoolsetIdType pid = 0x61,
                  const std::string &desc = "descPhysicalPool",
                  uint64_t diskCapacity = 10240) {
         PhysicalPool pool(id,
                 name,
+                pid,
                 desc);
         pool.SetDiskCapacity(diskCapacity);
         EXPECT_CALL(*storage_, StoragePhysicalPool(_))
             .WillOnce(Return(true));
 
         int ret = topology_->AddPhysicalPool(pool);
-        ASSERT_EQ(kTopoErrCodeSuccess, ret);
+        ASSERT_EQ(kTopoErrCodeSuccess, ret)
+            << "should have PrepareAddPoolset()";
     }
 
     void PrepareAddZone(ZoneIdType id = 0x21,
@@ -172,6 +195,9 @@ class TestTopologyChunkAllocator : public ::testing::Test {
             EXPECT_CALL(*storage_, StorageChunkServer(_))
                 .WillOnce(Return(true));
         int ret = topology_->AddChunkServer(cs);
+        ChunkServerStat stat;
+        stat.chunkFilepoolSize = diskCapacity-diskUsed;
+        topoStat_->UpdateChunkServerStat(id, stat);
         ASSERT_EQ(kTopoErrCodeSuccess, ret) << "should have PrepareAddServer()";
     }
 
@@ -196,6 +222,8 @@ class TestTopologyChunkAllocator : public ::testing::Test {
     std::shared_ptr<MockStorage> storage_;
     std::shared_ptr<MockAllocStatistic> allocStatistic_;
     std::shared_ptr<Topology> topology_;
+    std::shared_ptr<TopologyStat> topoStat_;
+    std::shared_ptr<ChunkFilePoolAllocHelp> chunkFilePoolAllocHelp_;
     std::shared_ptr<TopologyChunkAllocatorImpl> testObj_;
 };
 
@@ -203,6 +231,7 @@ TEST_F(TestTopologyChunkAllocator,
     Test_AllocateChunkRandomInSingleLogicalPool_success) {
     std::vector<CopysetIdInfo> infos;
 
+    PrepareAddPoolset();
     PoolIdType logicalPoolId = 0x01;
     PoolIdType physicalPoolId = 0x11;
     CopySetIdType copysetId = 0x51;
@@ -231,6 +260,7 @@ TEST_F(TestTopologyChunkAllocator,
 
     bool ret =
         testObj_->AllocateChunkRandomInSingleLogicalPool(INODE_PAGEFILE,
+            "testPoolset",
             2,
             1024,
             &infos);
@@ -249,6 +279,7 @@ TEST_F(TestTopologyChunkAllocator,
     std::vector<CopysetIdInfo> infos;
     bool ret =
         testObj_->AllocateChunkRandomInSingleLogicalPool(INODE_PAGEFILE,
+            "testPoolset",
             1,
             1024,
             &infos);
@@ -257,9 +288,116 @@ TEST_F(TestTopologyChunkAllocator,
 }
 
 TEST_F(TestTopologyChunkAllocator,
+    Test_AllocateChunkRandomInSingleLogicalPool_shouldfail) {
+    std::vector<CopysetIdInfo> infos;
+
+    PoolIdType logicalPoolId = 0x01;
+    PoolIdType physicalPoolId = 0x11;
+    CopySetIdType copysetId = 0x51;
+
+    PrepareAddPoolset();
+    PrepareAddPhysicalPool(physicalPoolId);
+    PrepareAddZone(0x21, "zone1", physicalPoolId);
+    PrepareAddZone(0x22, "zone2", physicalPoolId);
+    PrepareAddZone(0x23, "zone3", physicalPoolId);
+    PrepareAddServer(0x31, "server1", "127.0.0.1", "127.0.0.1", 0x21, 0x11);
+    PrepareAddServer(0x32, "server2", "127.0.0.1", "127.0.0.1", 0x22, 0x11);
+    PrepareAddServer(0x33, "server3", "127.0.0.1", "127.0.0.1", 0x23, 0x11);
+    PrepareAddLogicalPool(logicalPoolId, "logicalPool1", physicalPoolId,
+        PAGEFILE);
+    std::set<ChunkServerIdType> replicas;
+    replicas.insert(0x41);
+    replicas.insert(0x42);
+    replicas.insert(0x43);
+    PrepareAddCopySet(copysetId, logicalPoolId, replicas);
+    PrepareAddCopySet(copysetId + 1, logicalPoolId, replicas, false);
+
+    EXPECT_CALL(*allocStatistic_, GetAllocByLogicalPool(_, _))
+        .WillRepeatedly(Return(true));
+
+    bool ret =
+        testObj_->AllocateChunkRandomInSingleLogicalPool(INODE_PAGEFILE,
+            "testPoolset",
+            2,
+            1024,
+            &infos);
+
+    ASSERT_FALSE(ret);
+
+    PrepareAddChunkServer(0x41, "token1", "nvme", 0x31, "127.0.0.1", 8200);
+    PrepareAddChunkServer(0x42, "token2", "nvme", 0x32, "127.0.0.1", 8200);
+    PrepareAddChunkServer(0x43, "token3", "nvme", 0x33, "127.0.0.1", 8200);
+
+        ret =
+    testObj_->AllocateChunkRandomInSingleLogicalPool(INODE_PAGEFILE,
+        "testPoolset",
+        2,
+        1024,
+        &infos);
+
+    ASSERT_TRUE(ret);
+
+    ChunkServerStat stat;
+    stat.chunkFilepoolSize = 0;
+    topoStat_->UpdateChunkServerStat(0x41, stat);
+    topoStat_->UpdateChunkServerStat(0x42, stat);
+    topoStat_->UpdateChunkServerStat(0x43, stat);
+
+        ret =
+    testObj_->AllocateChunkRandomInSingleLogicalPool(INODE_PAGEFILE,
+        "testPoolset",
+        2,
+        1024,
+        &infos);
+
+    ASSERT_FALSE(ret);
+}
+
+TEST_F(TestTopologyChunkAllocator,
+    Test_GetRemainingSpaceInLogicalPool_UseChunkFilePool) {
+    std::vector<CopysetIdInfo> infos;
+
+    PoolIdType logicalPoolId = 0x01;
+    PoolIdType physicalPoolId = 0x11;
+    CopySetIdType copysetId = 0x51;
+
+    PrepareAddPoolset();
+    PrepareAddPhysicalPool(physicalPoolId);
+    PrepareAddZone(0x21, "zone1", physicalPoolId);
+    PrepareAddZone(0x22, "zone2", physicalPoolId);
+    PrepareAddZone(0x23, "zone3", physicalPoolId);
+    PrepareAddServer(0x31, "server1", "127.0.0.1", "127.0.0.1", 0x21, 0x11);
+    PrepareAddServer(0x32, "server2", "127.0.0.1", "127.0.0.1", 0x22, 0x11);
+    PrepareAddServer(0x33, "server3", "127.0.0.1", "127.0.0.1", 0x23, 0x11);
+    PrepareAddLogicalPool(logicalPoolId, "logicalPool1", physicalPoolId,
+        PAGEFILE);
+    std::set<ChunkServerIdType> replicas;
+    replicas.insert(0x41);
+    replicas.insert(0x42);
+    replicas.insert(0x43);
+    PrepareAddCopySet(copysetId, logicalPoolId, replicas);
+    PrepareAddCopySet(copysetId + 1, logicalPoolId, replicas, false);
+
+    EXPECT_CALL(*allocStatistic_, GetAllocByLogicalPool(_, _))
+        .WillRepeatedly(Return(true));
+
+    PrepareAddChunkServer(0x41, "token1", "nvme", 0x31, "127.0.0.1", 8200);
+    PrepareAddChunkServer(0x42, "token2", "nvme", 0x32, "127.0.0.1", 8200);
+    PrepareAddChunkServer(0x43, "token3", "nvme", 0x33, "127.0.0.1", 8200);
+    std::map<PoolIdType, double> enoughsize;
+    std::vector<PoolIdType> pools ={0x01};
+    for (int i = 0; i < 10; i++) {
+        testObj_->GetRemainingSpaceInLogicalPool(pools,
+                                                 &enoughsize, "testPoolset");
+        ASSERT_EQ(enoughsize[logicalPoolId], 1109);
+    }
+}
+
+TEST_F(TestTopologyChunkAllocator,
     Test_AllocateChunkRoundRobinInSingleLogicalPool_success) {
     std::vector<CopysetIdInfo> infos;
 
+    PrepareAddPoolset();
     PoolIdType logicalPoolId = 0x01;
     PoolIdType physicalPoolId = 0x11;
 
@@ -291,6 +429,7 @@ TEST_F(TestTopologyChunkAllocator,
 
     bool ret =
         testObj_->AllocateChunkRoundRobinInSingleLogicalPool(INODE_PAGEFILE,
+            "testPoolset",
             3,
             1024,
             &infos);
@@ -306,6 +445,7 @@ TEST_F(TestTopologyChunkAllocator,
     std::vector<CopysetIdInfo> infos2;
     ret =
         testObj_->AllocateChunkRoundRobinInSingleLogicalPool(INODE_PAGEFILE,
+            "testPoolset",
             3,
             1024,
             &infos2);
@@ -357,6 +497,7 @@ TEST_F(TestTopologyChunkAllocator,
     std::vector<CopysetIdInfo> infos;
     bool ret =
         testObj_->AllocateChunkRoundRobinInSingleLogicalPool(INODE_PAGEFILE,
+            "testPoolset",
             1,
             1024,
             &infos);
@@ -367,6 +508,7 @@ TEST_F(TestTopologyChunkAllocator,
 TEST_F(TestTopologyChunkAllocator,
     Test_AllocateChunkRoundRobinInSingleLogicalPool_copysetEmpty) {
     std::vector<CopysetIdInfo> infos;
+    PrepareAddPoolset();
     PoolIdType logicalPoolId = 0x01;
     PoolIdType physicalPoolId = 0x11;
 
@@ -374,6 +516,7 @@ TEST_F(TestTopologyChunkAllocator,
     PrepareAddLogicalPool(logicalPoolId);
     bool ret =
         testObj_->AllocateChunkRoundRobinInSingleLogicalPool(INODE_PAGEFILE,
+            "testPoolset",
             1,
             1024,
             &infos);
@@ -384,7 +527,7 @@ TEST_F(TestTopologyChunkAllocator,
 TEST_F(TestTopologyChunkAllocator,
     Test_AllocateChunkRoundRobinInSingleLogicalPool_logicalPoolIsDENY) {
     std::vector<CopysetIdInfo> infos;
-
+    PrepareAddPoolset();
     PoolIdType logicalPoolId = 0x01;
     PoolIdType physicalPoolId = 0x11;
 
@@ -421,6 +564,7 @@ TEST_F(TestTopologyChunkAllocator,
 
     bool ret =
         testObj_->AllocateChunkRoundRobinInSingleLogicalPool(INODE_PAGEFILE,
+            "testPoolset",
             3,
             1024,
             &infos);

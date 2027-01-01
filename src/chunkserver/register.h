@@ -28,6 +28,8 @@
 #include <vector>
 #include "src/fs/local_filesystem.h"
 #include "proto/chunkserver.pb.h"
+#include "src/chunkserver/epoch_map.h"
+#include "src/chunkserver/datastore/file_pool.h"
 
 using ::curve::fs::LocalFileSystem;
 
@@ -47,6 +49,12 @@ struct RegisterOptions {
     std::string chunkserverDiskType;
     int registerRetries;
     int registerTimeout;
+    uint32_t blockSize = 0;
+    uint32_t chunkSize = 0;
+
+    uint32_t useChunkFilePoolAsWalPoolReserve;
+    bool useChunkFilePoolAsWalPool;
+    std::shared_ptr<FilePool> chunkFilepool;
 
     std::shared_ptr<LocalFileSystem> fs;
 };
@@ -57,11 +65,15 @@ class Register {
     ~Register() {}
 
     /**
-     * @brief RegisterToMDS 向mds注册
+     * @brief RegisterToMDS regist to mds
      *
-     * @param[out] metadata 注册获取的chunkserver元数据信息
+     * @param[in] localMetadata local meta
+     * @param[out] metadata chunkserver meta
+     * @param[in,out] epochMap  epochMap to update
      */
-    int RegisterToMDS(ChunkServerMetadata *metadata);
+    int RegisterToMDS(const ChunkServerMetadata *localMetadata,
+        ChunkServerMetadata *metadata,
+        const std::shared_ptr<EpochMap> &epochMap);
 
     /**
      * @brief 持久化ChunkServer元数据

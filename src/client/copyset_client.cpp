@@ -54,7 +54,7 @@ int CopysetClient::Init(MetaCache *metaCache,
     iosenderopt_ = ioSenderOpt;
 
     LOG(INFO) << "CopysetClient init success, conf info: "
-              << ", chunkserverOPRetryIntervalUS = "
+                 "chunkserverOPRetryIntervalUS = "
               << iosenderopt_.failRequestOpt.chunkserverOPRetryIntervalUS
               << ", chunkserverOPMaxRetry = "
               << iosenderopt_.failRequestOpt.chunkserverOPMaxRetry
@@ -88,7 +88,7 @@ bool CopysetClient::FetchLeader(LogicPoolID lpid, CopysetID cpid,
 // 这两种状况都会调用该接口，因为对于重试的RPC有可能需要重新push到队列中
 // 非重试的RPC如果重新push到队列中会导致死锁。
 int CopysetClient::ReadChunk(const ChunkIDInfo& idinfo, uint64_t sn,
-                             off_t offset, size_t length, uint64_t appliedindex,
+                             off_t offset, size_t length,
                              const RequestSourceInfo& sourceInfo,
                              google::protobuf::Closure* done) {
     RequestClosure* reqclosure = static_cast<RequestClosure*>(done);
@@ -124,20 +124,22 @@ int CopysetClient::ReadChunk(const ChunkIDInfo& idinfo, uint64_t sn,
 
     auto task = [&](Closure* done, std::shared_ptr<RequestSender> senderPtr) {
         ReadChunkClosure *readDone = new ReadChunkClosure(this, done);
-        senderPtr->ReadChunk(idinfo, sn, offset, length,
-                             appliedindex, sourceInfo, readDone);
+        senderPtr->ReadChunk(idinfo, sn, offset,
+                             length, sourceInfo, readDone);
     };
 
     return DoRPCTask(idinfo, task, doneGuard.release());
 }
 
-int CopysetClient::WriteChunk(const ChunkIDInfo& idinfo, uint64_t sn,
+int CopysetClient::WriteChunk(const ChunkIDInfo& idinfo,
+                              uint64_t fileId,
+                              uint64_t epoch,
+                              uint64_t sn,
                               const butil::IOBuf& data,
                               off_t offset, size_t length,
                               const RequestSourceInfo& sourceInfo,
                               google::protobuf::Closure* done) {
     std::shared_ptr<RequestSender> senderPtr = nullptr;
-    ChunkServerID leaderId;
     butil::EndPoint leaderAddr;
 
     RequestClosure* reqclosure = static_cast<RequestClosure*>(done);
@@ -173,7 +175,8 @@ int CopysetClient::WriteChunk(const ChunkIDInfo& idinfo, uint64_t sn,
 
     auto task = [&](Closure* done, std::shared_ptr<RequestSender> senderPtr) {
         WriteChunkClosure* writeDone = new WriteChunkClosure(this, done);
-        senderPtr->WriteChunk(idinfo, sn, data, offset, length, sourceInfo,
+        senderPtr->WriteChunk(idinfo, fileId, epoch, sn,
+                              data, offset, length, sourceInfo,
                               writeDone);
     };
 

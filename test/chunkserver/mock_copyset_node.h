@@ -26,11 +26,13 @@
 #include <gmock/gmock.h>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "src/chunkserver/copyset_node.h"
 
 namespace curve {
 namespace chunkserver {
+
 
 class MockCopysetNode : public CopysetNode {
  public:
@@ -41,7 +43,9 @@ class MockCopysetNode : public CopysetNode {
     MOCK_METHOD0(Run, int());
     MOCK_METHOD0(Fini, void());
     MOCK_CONST_METHOD0(IsLeaderTerm, bool());
+    MOCK_METHOD(bool, IsLeaseLeader, (const braft::LeaderLeaseStatus&), (const, override));  // NOLINT
     MOCK_CONST_METHOD0(GetLeaderId, PeerId());
+    MOCK_METHOD1(ListPeers, void(std::vector<Peer>*));
     MOCK_CONST_METHOD0(GetConfEpoch, uint64_t());
     MOCK_METHOD1(UpdateAppliedIndex, void(uint64_t));
     MOCK_CONST_METHOD0(GetAppliedIndex, uint64_t());
@@ -49,9 +53,15 @@ class MockCopysetNode : public CopysetNode {
     MOCK_METHOD1(GetHash, int(std::string*));
     MOCK_METHOD1(GetStatus, void(NodeStatus*));
     MOCK_METHOD1(GetLeaderStatus, bool(NodeStatus*));
+    MOCK_METHOD(void, GetLeaderLeaseStatus, (braft::LeaderLeaseStatus*), (override));  // NOLINT
     MOCK_CONST_METHOD0(GetDataStore, std::shared_ptr<CSDataStore>());
     MOCK_CONST_METHOD0(GetConcurrentApplyModule, ConcurrentApplyModule*());
+    MOCK_METHOD0(GetFailedScanMap, std::vector<ScanMap>&());
     MOCK_METHOD1(Propose, void(const braft::Task&));
+    MOCK_METHOD1(SetScan, void(bool));
+    MOCK_CONST_METHOD0(GetScan, bool());
+    MOCK_METHOD1(SetLastScan, void(uint64_t));
+    MOCK_CONST_METHOD0(GetLastScan, uint64_t());
 
     MOCK_METHOD1(on_apply, void(::braft::Iterator&));
     MOCK_METHOD0(on_shutdown, void());

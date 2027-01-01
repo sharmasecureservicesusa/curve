@@ -29,7 +29,7 @@
 
 #define CBD_BACKEND_FAKE
 
-#include "src/client/libcbd.h"
+#include "include/client/libcbd.h"
 #include "include/client/libcurve.h"
 
 void LibcbdExt4TestCallback(CurveAioContext* context) {
@@ -42,7 +42,7 @@ TEST(TestLibcbdExt4, InitTest) {
 
     memset(&opt, 0, sizeof(opt));
 
-    opt.datahome = ".";
+    opt.datahome = const_cast<char*>(".");
     ret = cbd_lib_init(&opt);
     ASSERT_EQ(ret, 0);
 
@@ -67,7 +67,7 @@ TEST(TestLibcbdExt4, ReadWriteTest) {
     memset(&opt, 0, sizeof(opt));
     memset(buf, 'a', BUFSIZE);
 
-    opt.datahome = ".";
+    opt.datahome = const_cast<char*>(".");
     ret = cbd_lib_init(&opt);
     ASSERT_EQ(ret, 0);
 
@@ -122,7 +122,7 @@ TEST(TestLibcbdExt4, AioReadWriteTest) {
     memset(&opt, 0, sizeof(opt));
     memset(buf, 'a', BUFSIZE);
 
-    opt.datahome = ".";
+    opt.datahome = const_cast<char*>(".");
     ret = cbd_lib_init(&opt);
     ASSERT_EQ(ret, 0);
 
@@ -166,4 +166,27 @@ TEST(TestLibcbdExt4, AioReadWriteTest) {
 
     ret = cbd_lib_fini();
     ASSERT_EQ(ret, 0);
+
+    ret = cbd_lib_filesize("no_exist_file");
+    ASSERT_EQ(ret, -1);
 }
+
+TEST(TestLibcbdExt4, IncreaseEpochTest) {
+    int ret;
+    CurveOptions opt;
+    std::string filename = "test.img";
+
+    memset(&opt, 0, sizeof(opt));
+
+    opt.datahome = const_cast<char*>(".");
+    ret = cbd_lib_init(&opt);
+    ASSERT_EQ(ret, 0);
+
+    ret = cbd_lib_increase_epoch(filename.c_str());
+    ASSERT_EQ(ret, 0);
+
+    ret = cbd_lib_fini();
+    ASSERT_EQ(ret, 0);
+}
+
+

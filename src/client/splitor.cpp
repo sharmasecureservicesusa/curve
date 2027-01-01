@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "src/client/file_instance.h"
@@ -47,7 +48,8 @@ void Splitor::Init(const IOSplitOption& ioSplitOpt) {
 int Splitor::IO2ChunkRequests(IOTracker* iotracker, MetaCache* metaCache,
                               std::vector<RequestContext*>* targetlist,
                               butil::IOBuf* data, off_t offset, size_t length,
-                              MDSClient* mdsclient, const FInfo_t* fileInfo) {
+                              MDSClient* mdsclient, const FInfo_t* fileInfo,
+                              const FileEpoch_t* fEpoch) {
     if (targetlist == nullptr || mdsclient == nullptr || metaCache == nullptr ||
         iotracker == nullptr || fileInfo == nullptr) {
         return -1;
@@ -62,10 +64,10 @@ int Splitor::IO2ChunkRequests(IOTracker* iotracker, MetaCache* metaCache,
     if (((fileInfo->stripeUnit == 0) && (fileInfo->stripeCount == 0)) ||
         fileInfo->stripeCount == 1 || iotracker->IsStripeDisabled()) {
         return SplitForNormal(iotracker, metaCache, targetlist, data, offset,
-                              length, mdsclient, fileInfo);
+                              length, mdsclient, fileInfo, fEpoch);
     } else {
         return SplitForStripe(iotracker, metaCache, targetlist, data, offset,
-                              length, mdsclient, fileInfo);
+                              length, mdsclient, fileInfo, fEpoch);
     }
 }
 
@@ -131,24 +133,40 @@ int Splitor::SingleChunkIO2ChunkRequests(
 bool Splitor::AssignInternal(IOTracker* iotracker, MetaCache* metaCache,
                              std::vector<RequestContext*>* targetlist,
                              butil::IOBuf* data, off_t off, size_t len,
-                             MDSClient* mdsclient, const FInfo_t* fileinfo,
+                             MDSClient* mdsclient, const FInfo_t* fileInfo,
+                             const FileEpoch_t* fEpoch,
                              ChunkIndex chunkidx) {
-    const auto maxSplitSizeBytes = 1024 * iosplitopt_.fileIOSplitMaxSizeKB;
+    lldiv_t res = std::div(
+        static_cast<long long>(chunkidx) * fileInfo->chunksize,  // NOLINT
+        static_cast<long long>(fileInfo->segmentsize));          // NOLINT
+
+    SegmentIndex segmentIndex = res.quot;
+    uint64_t startOffset = res.rem + off;
+
+    FileSegment* fileSegment = metaCache->GetFileSegment(segmentIndex);
+
+    if (iotracker->Optype() == OpType::DISCARD) {
+        return MarkDiscardBitmap(iotracker, fileSegment, segmentIndex,
+                                 startOffset, len);
+    }
+
+    FileSegmentReadLockGuard lk(fileSegment);
+
+    // clear discard bitmap
+    fileSegment->ClearBitmap(startOffset, len);
 
     ChunkIDInfo chunkIdInfo;
     MetaCacheErrorType errCode =
         metaCache->GetChunkInfoByIndex(chunkidx, &chunkIdInfo);
 
-
-    if (errCode == MetaCacheErrorType::CHUNKINFO_NOT_FOUND ||
-       (errCode == MetaCacheErrorType::OK && !chunkIdInfo.chunkExist &&
-       iotracker->Optype() == OpType::WRITE)) {
+    if (NeedGetOrAllocateSegment(errCode, iotracker->Optype(), chunkIdInfo,
+                                 metaCache)) {
         bool isAllocateSegment =
             iotracker->Optype() == OpType::READ ? false : true;
         if (false == GetOrAllocateSegment(
                          isAllocateSegment,
-                         static_cast<uint64_t>(chunkidx) * fileinfo->chunksize,
-                         mdsclient, metaCache, fileinfo, chunkidx)) {
+                         static_cast<uint64_t>(chunkidx) * fileInfo->chunksize,
+                         mdsclient, metaCache, fileInfo, fEpoch, chunkidx)) {
             return false;
         }
 
@@ -157,27 +175,31 @@ bool Splitor::AssignInternal(IOTracker* iotracker, MetaCache* metaCache,
 
     if (errCode == MetaCacheErrorType::OK) {
         int ret = 0;
-        uint64_t appliedindex_ = 0;
-
-        // only read needs applied-index
-        if (iotracker->Optype() == OpType::READ) {
-            appliedindex_ = metaCache->GetAppliedIndex(chunkIdInfo.lpid_,
-                                                       chunkIdInfo.cpid_);
-        }
 
         std::vector<RequestContext*> templist;
         ret = SingleChunkIO2ChunkRequests(iotracker, metaCache, &templist,
                                           chunkIdInfo, data, off, len,
-                                          fileinfo->seqnum);
+                                          fileInfo->seqnum);
 
         for (auto& ctx : templist) {
-            ctx->appliedindex_ = appliedindex_;
+            ctx->fileId_ = fileInfo->id;
+            if (fEpoch != nullptr) {
+                ctx->epoch_ = fEpoch->epoch;
+            } else {
+                ctx->epoch_ = 0;
+            }
             ctx->sourceInfo_ =
                 CalcRequestSourceInfo(iotracker, metaCache, chunkidx);
         }
 
         targetlist->insert(targetlist->end(), templist.begin(),
                             templist.end());
+
+        if (ret == 0) {
+            // acquire filesegment read lock
+            fileSegment->AcquireReadLock();
+            iotracker->segmentLocks_.emplace_back(fileSegment);
+        }
 
         return ret == 0;
     }
@@ -193,22 +215,30 @@ bool Splitor::GetOrAllocateSegment(bool allocateIfNotExist,
                                    MDSClient* mdsClient,
                                    MetaCache* metaCache,
                                    const FInfo* fileInfo,
+                                   const FileEpoch_t *fEpoch,
                                    ChunkIndex chunkidx) {
     SegmentInfo segmentInfo;
     LIBCURVE_ERROR errCode = mdsClient->GetOrAllocateSegment(
-        allocateIfNotExist, offset, fileInfo, &segmentInfo);
+        allocateIfNotExist, offset, fileInfo, fEpoch, &segmentInfo);
 
-    if (errCode == LIBCURVE_ERROR::FAILED ||
-        errCode == LIBCURVE_ERROR::AUTHFAIL) {
-        LOG(ERROR) << "GetOrAllocateSegmen failed, filename: "
-                   << fileInfo->filename << ", offset: " << offset;
-        return false;
-    } else if (errCode == LIBCURVE_ERROR::NOT_ALLOCATE) {
-        // this chunkIdInfo(0, 0, 0) identify the unallocated chunk when read
-        ChunkIDInfo chunkIdInfo(0, 0, 0);
-        chunkIdInfo.chunkExist = false;
-        metaCache->UpdateChunkInfoByIndex(chunkidx, chunkIdInfo);
-        return true;
+    if (errCode != LIBCURVE_ERROR::OK) {
+        if (errCode == LIBCURVE_ERROR::NOT_ALLOCATE) {
+            // this chunkIdInfo(0, 0, 0) identify
+            // the unallocated chunk when read
+            ChunkIDInfo chunkIdInfo(0, 0, 0);
+            chunkIdInfo.chunkExist = false;
+            metaCache->UpdateChunkInfoByIndex(chunkidx, chunkIdInfo);
+            return true;
+        }
+        if (errCode == LIBCURVE_ERROR::EPOCH_TOO_OLD) {
+            LOG(WARNING) << "GetOrAllocateSegmen epoch too old, filename: "
+                         << fileInfo->filename << ", offset: " << offset;
+            return false;
+        } else {
+            LOG(ERROR) << "GetOrAllocateSegmen failed, filename: "
+                       << fileInfo->filename << ", offset: " << offset;
+            return false;
+        }
     }
 
     const auto chunksize = fileInfo->chunksize;
@@ -220,7 +250,7 @@ bool Splitor::GetOrAllocateSegment(bool allocateIfNotExist,
         ++count;
     }
 
-    std::vector<CopysetInfo> copysetInfos;
+    std::vector<CopysetInfo<ChunkServerID>> copysetInfos;
     errCode = mdsClient->GetServerList(segmentInfo.lpcpIDInfo.lpid,
                                        segmentInfo.lpcpIDInfo.cpidVec,
                                        &copysetInfos);
@@ -241,15 +271,13 @@ bool Splitor::GetOrAllocateSegment(bool allocateIfNotExist,
     for (const auto& copysetInfo : copysetInfos) {
         for (const auto& peerInfo : copysetInfo.csinfos_) {
             metaCache->AddCopysetIDInfo(
-                peerInfo.chunkserverID,
+                peerInfo.peerID,
                 CopysetIDInfo(segmentInfo.lpcpIDInfo.lpid, copysetInfo.cpid_));
         }
     }
 
-    for (const auto& copysetInfo : copysetInfos) {
-        metaCache->UpdateCopysetInfo(segmentInfo.lpcpIDInfo.lpid,
-                                     copysetInfo.cpid_, copysetInfo);
-    }
+    metaCache->AddCopysetsInfo(segmentInfo.lpcpIDInfo.lpid,
+                               std::move(copysetInfos));
 
     return true;
 }
@@ -257,7 +285,8 @@ bool Splitor::GetOrAllocateSegment(bool allocateIfNotExist,
 int Splitor::SplitForNormal(IOTracker* iotracker, MetaCache* metaCache,
                             std::vector<RequestContext*>* targetlist,
                             butil::IOBuf* data, off_t offset, size_t length,
-                            MDSClient* mdsclient, const FInfo_t* fileInfo) {
+                            MDSClient* mdsclient, const FInfo_t* fileInfo,
+                            const FileEpoch_t* fEpoch) {
     const uint64_t chunksize = fileInfo->chunksize;
 
     uint64_t currentChunkIndex = offset / chunksize;
@@ -286,7 +315,7 @@ int Splitor::SplitForNormal(IOTracker* iotracker, MetaCache* metaCache,
 
         if (!AssignInternal(iotracker, metaCache, targetlist, data,
                             currentChunkOffset, requestLength, mdsclient,
-                            fileInfo, currentChunkIndex)) {
+                            fileInfo, fEpoch, currentChunkIndex)) {
             LOG(ERROR) << "request split failed"
                        << ", off = " << currentChunkOffset
                        << ", len = " << requestLength
@@ -312,7 +341,8 @@ int Splitor::SplitForNormal(IOTracker* iotracker, MetaCache* metaCache,
 int Splitor::SplitForStripe(IOTracker* iotracker, MetaCache* metaCache,
                             std::vector<RequestContext*>* targetlist,
                             butil::IOBuf* data, off_t offset, size_t length,
-                            MDSClient* mdsclient, const FInfo_t* fileInfo) {
+                            MDSClient* mdsclient, const FInfo_t* fileInfo,
+                            const FileEpoch_t* fEpoch) {
     const uint64_t chunksize = fileInfo->chunksize;
     const uint64_t stripeUnit = fileInfo->stripeUnit;
     const uint64_t stripeCount = fileInfo->stripeCount;
@@ -320,7 +350,6 @@ int Splitor::SplitForStripe(IOTracker* iotracker, MetaCache* metaCache,
 
     uint64_t cur = offset;
     uint64_t left = length;
-    uint64_t curChunkIndex = 0;
 
     while (left > 0) {
         uint64_t blockIndex = cur / stripeUnit;
@@ -336,8 +365,8 @@ int Splitor::SplitForStripe(IOTracker* iotracker, MetaCache* metaCache,
         uint64_t requestLength = std::min((stripeUnit - blockOff), left);
 
         if (!AssignInternal(iotracker, metaCache, targetlist, data,
-                            curChunkOffset, requestLength, mdsclient, fileInfo,
-                            curChunkIndex)) {
+                            curChunkOffset, requestLength, mdsclient,
+                            fileInfo, fEpoch, curChunkIndex)) {
             LOG(ERROR) << "request split failed"
                        << ", off = " << curChunkOffset
                        << ", len = " << requestLength
@@ -353,6 +382,19 @@ int Splitor::SplitForStripe(IOTracker* iotracker, MetaCache* metaCache,
     }
 
     return 0;
+}
+
+bool Splitor::MarkDiscardBitmap(IOTracker* iotracker, FileSegment* fileSegment,
+                                SegmentIndex segmentIndex, uint64_t offset,
+                                uint64_t len) {
+    FileSegmentWriteLockGuard lk(fileSegment);
+    fileSegment->SetBitmap(offset, len);
+
+    if (fileSegment->IsAllBitSet()) {
+        iotracker->discardSegments_.emplace(segmentIndex);
+    }
+
+    return true;
 }
 
 RequestSourceInfo Splitor::CalcRequestSourceInfo(IOTracker* ioTracker,
@@ -373,6 +415,20 @@ RequestSourceInfo Splitor::CalcRequestSourceInfo(IOTracker* ioTracker,
     }
 
     return {};
+}
+
+bool Splitor::NeedGetOrAllocateSegment(MetaCacheErrorType error, OpType opType,
+                                       const ChunkIDInfo& chunkInfo,
+                                       const MetaCache* metaCache) {
+    if (error == MetaCacheErrorType::CHUNKINFO_NOT_FOUND) {
+        return true;
+    } else if (error == MetaCacheErrorType::OK && !chunkInfo.chunkExist) {
+        return (opType == OpType::WRITE) ||
+               (opType == OpType::READ &&
+                !metaCache->GetFileInfo()->openflags.exclusive);
+    }
+
+    return false;
 }
 
 }   // namespace client

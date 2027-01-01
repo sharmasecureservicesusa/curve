@@ -31,7 +31,7 @@
 #include "src/common/crc32.h"
 #include "src/common/string_util.h"
 #include "src/chunkserver/register.h"
-#include "src/chunkserver/uri_paser.h"
+#include "src/common/uri_parser.h"
 #include "src/chunkserver/chunkserver_helper.h"
 #include "proto/topology.pb.h"
 
@@ -52,10 +52,11 @@ Register::Register(const RegisterOptions &ops) {
     inServiceIndex_ = 0;
 }
 
-int Register::RegisterToMDS(ChunkServerMetadata *metadata) {
+int Register::RegisterToMDS(const ChunkServerMetadata *localMetadata,
+                            ChunkServerMetadata *metadata,
+                            const std::shared_ptr<EpochMap> &epochMap) {
     ::curve::mds::topology::ChunkServerRegistRequest req;
     ::curve::mds::topology::ChunkServerRegistResponse resp;
-
     req.set_disktype(ops_.chunkserverDiskType);
     req.set_diskpath(ops_.chunserverStoreUri);
     req.set_hostip(ops_.chunkserverInternalIp);
@@ -63,12 +64,29 @@ int Register::RegisterToMDS(ChunkServerMetadata *metadata) {
         req.set_externalip(ops_.chunkserverExternalIp);
     }
     req.set_port(ops_.chunkserverPort);
+    uint64_t chunkPoolSize = ops_.chunkFilepool->Size() *
+                             ops_.chunkFilepool->GetFilePoolOpt().fileSize;
+    req.set_chunkfilepoolsize(chunkPoolSize);
+    if (ops_.chunkFilepool->GetFilePoolOpt().getFileFromPool) {
+        req.set_usechunkfilepoolaswalpool(ops_.useChunkFilePoolAsWalPool);
+        req.set_usechunkfilepoolaswalpoolreserve(
+            ops_.useChunkFilePoolAsWalPoolReserve);
+    }
+
+    if (localMetadata != nullptr) {
+        req.set_chunkserverid(localMetadata->id());
+        req.set_token(localMetadata->token());
+    }
+    req.set_blocksize(ops_.blockSize);
+    req.set_chunksize(ops_.chunkSize);
 
     LOG(INFO) << " Registering to MDS " << mdsEps_[inServiceIndex_]
               << ". internal ip: " << ops_.chunkserverInternalIp
               << ", port: " << ops_.chunkserverPort
               << ", enable external server: " << ops_.enableExternalServer
-              << ", external ip: " << ops_.chunkserverExternalIp;
+              << ", external ip: " << ops_.chunkserverExternalIp
+              << ", size =" << chunkPoolSize
+              << ", block size: " << ops_.blockSize;
 
     int retries = ops_.registerRetries;
     while (retries >= 0) {
@@ -92,8 +110,7 @@ int Register::RegisterToMDS(ChunkServerMetadata *metadata) {
             break;
         } else {
             LOG(ERROR) << ops_.chunkserverInternalIp << ":"
-                       << ops_.chunkserverPort
-                       << " Fail to register to MDS "
+                       << ops_.chunkserverPort << " Fail to register to MDS "
                        << mdsEps_[inServiceIndex_]
                        << ", cntl errorCode: " << cntl.ErrorCode() << ","
                        << " cntl error: " << cntl.ErrorText() << ","
@@ -113,6 +130,13 @@ int Register::RegisterToMDS(ChunkServerMetadata *metadata) {
                    << " Fail to register to MDS for " << ops_.registerRetries
                    << " times.";
         return -1;
+    }
+
+    if (resp.epochmap_size() != 0) {
+        for (auto it = resp.epochmap().begin(); it != resp.epochmap().end();
+             it++) {
+            epochMap->UpdateEpoch(it->first, it->second);
+        }
     }
 
     metadata->set_version(CURRENT_METADATA_VERSION);
@@ -137,7 +161,7 @@ int Register::RegisterToMDS(ChunkServerMetadata *metadata) {
 int Register::PersistChunkServerMeta(const ChunkServerMetadata &metadata) {
     int fd;
     std::string metaFile =
-        UriParser::GetPathFromUri(ops_.chunkserverMetaUri);
+        curve::common::UriParser::GetPathFromUri(ops_.chunkserverMetaUri);
 
     std::string metaStr;
     if (!ChunkServerMetaHelper::EncodeChunkServerMeta(metadata, &metaStr)) {
@@ -151,8 +175,8 @@ int Register::PersistChunkServerMeta(const ChunkServerMetadata &metadata) {
         return -1;
     }
 
-    if (ops_.fs->Write(
-        fd, metaStr.c_str(), 0, metaStr.size()) < metaStr.size()) {
+    if (ops_.fs->Write(fd, metaStr.c_str(), 0, metaStr.size()) <
+        static_cast<int>(metaStr.size())) {
         LOG(ERROR) << "Failed to write chunkserver metadata file";
         return -1;
     }

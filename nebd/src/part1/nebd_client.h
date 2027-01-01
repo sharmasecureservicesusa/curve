@@ -76,7 +76,7 @@ class NebdClient {
      *  @param filename：文件名
      *  @return 成功返回文件fd，失败返回错误码
      */
-    int Open(const char* filename);
+    int Open(const char* filename, const NebdOpenFlags* flags);
 
     /**
      *  @brief close文件
@@ -99,6 +99,8 @@ class NebdClient {
      *  @return 成功返回文件size，失败返回错误码
      */
     int64_t GetFileSize(int fd);
+
+    int64_t GetBlockSize(int fd);
 
     /**
      *  @brief discard文件，异步函数

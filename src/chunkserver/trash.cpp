@@ -28,7 +28,7 @@
 #include "src/chunkserver/datastore/filename_operator.h"
 #include "src/chunkserver/copyset_node.h"
 #include "include/chunkserver/chunkserver_common.h"
-#include "src/chunkserver/uri_paser.h"
+#include "src/common/uri_parser.h"
 #include "src/chunkserver/raftlog/define.h"
 
 using ::curve::chunkserver::RAFT_DATA_DIR;
@@ -41,7 +41,8 @@ namespace chunkserver {
 int Trash::Init(TrashOptions options) {
     isStop_ = true;
 
-    if (UriParser::ParseUri(options.trashPath, &trashPath_).empty()) {
+    if (curve::common::UriParser::ParseUri(options.trashPath, &trashPath_)
+            .empty()) {
         LOG(ERROR) << "not support trash uri's protocol"
                    << " error trashPath is: " << options.trashPath;
         return -1;
@@ -184,7 +185,7 @@ bool Trash::IsCopysetInTrash(const std::string &dirName) {
     // 目录是十进制形式
     // 例如：2860448220024 (poolId: 666, copysetId: 888)
     uint64_t groupId;
-    int n = dirName.find(".");
+    auto n = dirName.find(".");
     if (n == std::string::npos) {
         return false;
     }
@@ -258,6 +259,7 @@ bool Trash::RecycleChunksAndWALInDir(
 
 bool Trash::RecycleChunkfile(
     const std::string &filepath, const std::string &filename) {
+    (void)filename;
     LockGuard lg(mtx_);
     if (0 != chunkFilePool_->RecycleFile(filepath)) {
         LOG(ERROR) << "Trash  failed recycle chunk " << filepath
@@ -271,6 +273,7 @@ bool Trash::RecycleChunkfile(
 
 bool Trash::RecycleWAL(
     const std::string &filepath, const std::string &filename) {
+    (void)filename;
     LockGuard lg(mtx_);
     if (walPool_ != nullptr && 0 != walPool_->RecycleFile(filepath)) {
         LOG(ERROR) << "Trash  failed recycle WAL " << filepath
@@ -306,27 +309,31 @@ bool Trash::IsWALFile(const std::string &fileName) {
 }
 
 uint32_t Trash::CountChunkNumInCopyset(const std::string &copysetPath) {
-    auto count = [&](const std::string& path) {
-        std::vector<std::string> chunks;
-        localFileSystem_->List(path, &chunks);
+    std::vector<std::string> files;
+    if (0 != localFileSystem_->List(copysetPath, &files)) {
+        LOG(ERROR) << "Trash failed to list files in " << copysetPath;
+        return 0;
+    }
 
-        uint32_t chunkNum = 0;
-        for (auto& chunk : chunks) {
+    // Traverse subdirectories
+    uint32_t chunkNum = 0;
+    for (auto &file : files) {
+        std::string filePath = copysetPath + "/" + file;
+        bool isDir = localFileSystem_->DirExists(filePath);
+        if (!isDir) {
             // valid: chunkfile, snapshotfile, walfile
-            if (!(IsChunkOrSnapShotFile(chunk) || IsWALFile(chunk))) {
+            if (!(IsChunkOrSnapShotFile(file) ||
+                  IsWALFile(file))) {
                 LOG(WARNING) << "Trash find a illegal file:"
-                             << chunk << " in " << path
-                             << ", filename: " << chunk;
+                             << file << " in " << copysetPath;
                 continue;
             }
             ++chunkNum;
+        } else {
+            chunkNum += CountChunkNumInCopyset(filePath);
         }
-
-        return chunkNum;
-    };
-
-    return count(copysetPath + "/" + RAFT_DATA_DIR)
-        + count(copysetPath + "/" + RAFT_LOG_DIR);
+    }
+    return chunkNum;
 }
 
 }  // namespace chunkserver

@@ -75,6 +75,7 @@ TEST_F(TestTopologyItem,
         rap,
         LogicalPool::UserPolicy(),
         0,
+        true,
         true);
 
     std::string retStr = lpool.GetRedundanceAndPlaceMentPolicyJsonStr();
@@ -109,6 +110,49 @@ TEST_F(TestTopologyItem, Test_SetCopySetMembersByJson_Fail) {
     std::string jsonStr = "[\"a\", 12, 13]";
     CopySetInfo cInfo(0x01, 0x11);
     ASSERT_EQ(false, cInfo.SetCopySetMembersByJson(jsonStr));
+}
+
+TEST(TestPhysicalPool, SerializeAndDeserializeTest) {
+    {
+        PhysicalPoolData data;
+        data.set_physicalpoolid(1);
+        data.set_physicalpoolname("pool1");
+        data.set_desc("");
+
+        std::string value;
+        ASSERT_TRUE(data.SerializeToString(&value));
+
+        PhysicalPool pool;
+        ASSERT_TRUE(pool.ParseFromString(value));
+
+        ASSERT_EQ(1, pool.GetId());
+        ASSERT_EQ(UNINTIALIZE_ID, pool.GetPoolsetId());
+
+        ASSERT_TRUE(pool.SerializeToString(&value));
+        ASSERT_TRUE(data.ParseFromString(value));
+        ASSERT_FALSE(data.has_poolsetid());
+    }
+
+    {
+        PhysicalPoolData data;
+        data.set_physicalpoolid(1);
+        data.set_physicalpoolname("pool1");
+        data.set_desc("");
+        data.set_poolsetid(1);
+
+        std::string value;
+        ASSERT_TRUE(data.SerializeToString(&value));
+
+        PhysicalPool pool;
+        ASSERT_TRUE(pool.ParseFromString(value));
+
+        ASSERT_EQ(1, pool.GetId());
+        ASSERT_EQ(1, pool.GetPoolsetId());
+
+        ASSERT_TRUE(pool.SerializeToString(&value));
+        ASSERT_TRUE(data.ParseFromString(value));
+        ASSERT_TRUE(data.has_poolsetid());
+    }
 }
 
 }  // namespace topology

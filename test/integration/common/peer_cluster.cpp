@@ -35,11 +35,13 @@
 #include "proto/copyset.pb.h"
 #include "src/chunkserver/chunkserver_helper.h"
 #include "src/fs/fs_common.h"
+#include "proto/cli2.pb.h"
 
 namespace curve {
 namespace chunkserver {
 
 using curve::fs::FileSystemType;
+
 
 PeerCluster::PeerCluster(const std::string &clusterName,
                          const LogicPoolID logicPoolID,
@@ -50,14 +52,33 @@ PeerCluster::PeerCluster(const std::string &clusterName,
     clusterName_(clusterName),
     snapshotIntervalS_(1),
     electionTimeoutMs_(1000),
+    paramsIndexs_(paramsIndexs),
     params_(params),
-    paramsIndexs_(paramsIndexs) {
+    isFakeMdsStart_(false) {
     logicPoolID_ = logicPoolID;
     copysetID_ = copysetID;
     for (auto it = peers.begin(); it != peers.end(); ++it) {
         peers_.push_back(*it);
         conf_.add_peer(it->address());
     }
+}
+
+int PeerCluster::StartFakeTopoloyService(const std::string &listenAddr) {
+    if (isFakeMdsStart_) {
+        return 0;
+    }
+    int ret = fakeMdsServer_.AddService(&fakeTopologyService_,
+                                        brpc::SERVER_DOESNT_OWN_SERVICE);
+    if (ret != 0) {
+        LOG(ERROR) << "AddService topology falied";
+        return ret;
+    }
+    ret = fakeMdsServer_.Start(listenAddr.c_str(), nullptr);
+    if (ret != 0) {
+        LOG(ERROR) << "Start Server failed";
+    }
+    isFakeMdsStart_ = true;
+    return ret;
 }
 
 int PeerCluster::StartPeer(const Peer &peer,
@@ -191,6 +212,49 @@ int PeerCluster::SignalPeer(const Peer &peer) {
     }
 }
 
+int PeerCluster:: ConfirmLeader(const LogicPoolID &logicPoolId,
+                        const CopysetID &copysetId,
+                        const std::string& leaderAddr,
+                        Peer *leader) {
+    brpc::Channel channel;
+    auto pos = leaderAddr.rfind(":");
+    std::string addr = leaderAddr.substr(0, pos);
+    if (channel.Init(addr.c_str(), NULL) != 0) {
+        LOG(ERROR) <<"Fail to init channel to " << leaderAddr.c_str();
+        return -1;
+    }
+    Peer *peer = new Peer();
+    CliService2_Stub stub(&channel);
+    GetLeaderRequest2 request;
+    GetLeaderResponse2 response;
+    brpc::Controller cntl;
+    request.set_logicpoolid(logicPoolId);
+    request.set_copysetid(copysetId);
+    request.set_allocated_peer(peer);
+    peer->set_address(addr);
+
+    stub.GetLeader(&cntl, &request, &response, NULL);
+    if (cntl.Failed()) {
+        LOG(ERROR) <<"confirm leader fail";
+        return -1;
+    }
+    Peer leader2 = response.leader();
+    PeerId leaderId2;
+    leaderId2.parse(leader2.address());
+    PeerId leaderId1;
+    leaderId1.parse(leader->address());
+    if (leaderId2.is_empty()) {
+        LOG(ERROR) <<"Confirmed leaderId is null";
+        return -1;
+    }
+    if (leaderId2 != leaderId1) {
+        LOG(INFO) << "twice leaderId is inconsistent, first is "
+                    << leaderId1 << " second is " << leaderId2;
+        return -1;
+    }
+    return 0;
+}
+
 int PeerCluster::WaitLeader(Peer *leaderPeer) {
     butil::Status status;
     /**
@@ -209,7 +273,12 @@ int PeerCluster::WaitLeader(Peer *leaderPeer) {
             usleep(electionTimeoutMs_ * 1000);
             LOG(INFO) << "Wait leader success, leader is: "
                       << leaderPeer->address();
-            return 0;
+            std::string leaderAddr = leaderPeer->address();
+            int ret = ConfirmLeader(logicPoolID_, copysetID_,
+                                    leaderAddr, leaderPeer);
+            if (ret == 0) {
+                return ret;
+            }
         } else {
             LOG(WARNING) << "Get leader failed, error: " << status.error_str()
                          << ", retry " << i + 1 << "th time.";
@@ -230,7 +299,7 @@ int PeerCluster::StopAllPeers() {
     return 0;
 }
 
-const Configuration PeerCluster::CopysetConf() const {
+Configuration PeerCluster::CopysetConf() const {
     return conf_;
 }
 
@@ -769,9 +838,9 @@ void CopysetStatusVerify(const std::vector<Peer> &peers,
         cntl.set_timeout_ms(2000);
         request.set_logicpoolid(logicPoolID);
         request.set_copysetid(copysetId);
-        Peer *peer = new Peer();
-        request.set_allocated_peer(peer);
-        peer->set_address(peerId.to_string());
+        Peer *peerP = new Peer();
+        request.set_allocated_peer(peerP);
+        peerP->set_address(peerId.to_string());
         request.set_queryhash(true);
         stub.GetCopysetStatus(&cntl, &request, &response, nullptr);
         LOG_IF(INFO, cntl.Failed()) << cntl.ErrorText();

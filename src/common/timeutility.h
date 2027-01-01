@@ -27,6 +27,7 @@
 #include <sys/types.h>
 #include <string>
 #include <vector>
+#include <ctime>
 
 namespace curve {
 namespace common {
@@ -49,6 +50,17 @@ class TimeUtility {
         timeval tm;
         gettimeofday(&tm, NULL);
         return tm.tv_sec;
+    }
+
+    static uint64_t GetCurrentHour() {
+        auto now = time(0);
+        return localtime(&now)->tm_hour;
+    }
+
+    static uint64_t CLockRealTimeMs() {
+        struct timespec now;
+        clock_gettime(CLOCK_REALTIME, &now);
+        return now.tv_sec * 1000L + now.tv_nsec / 1000000;
     }
 
     // 时间戳转成标准时间输出在standard里面,时间戳单位为秒

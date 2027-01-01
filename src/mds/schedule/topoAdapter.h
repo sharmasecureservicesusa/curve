@@ -34,11 +34,15 @@
 #include "proto/topology.pb.h"
 #include "proto/heartbeat.pb.h"
 
+namespace curve {
+namespace mds {
+namespace schedule {
 using ::curve::mds::topology::ChunkServerIdType;
 using ::curve::mds::topology::PoolIdType;
 using ::curve::mds::topology::ServerIdType;
 using ::curve::mds::topology::ZoneIdType;
 using ::curve::mds::topology::EpochType;
+using ::curve::mds::topology::LastScanSecType;
 using ::curve::mds::topology::CopySetKey;
 using ::curve::mds::topology::CopySetIdType;
 using ::curve::mds::topology::OnlineState;
@@ -57,10 +61,6 @@ using ::curve::mds::heartbeat::ConfigChangeType;
 using ::curve::mds::heartbeat::CopysetStatistics;
 using ::curve::mds::heartbeat::ChunkServerStatisticInfo;
 
-namespace curve {
-namespace mds {
-namespace schedule {
-
 struct PeerInfo {
  public:
     PeerInfo() : id(UNINTIALIZE_ID), port(0) {}
@@ -72,6 +72,14 @@ struct PeerInfo {
     ServerIdType serverId;
     std::string ip;
     uint32_t port;
+
+    bool operator == (const PeerInfo& other) const {
+        return id == other.id &&
+               zoneId == other.zoneId &&
+               serverId == other.serverId &&
+               ip == other.ip &&
+               port == other.port;
+    }
 };
 
 struct CopySetConf {
@@ -91,8 +99,9 @@ struct CopySetConf {
 };
 
 struct CopySetInfo {
- public:
     CopySetInfo() : logicalPoolWork(false) {}
+
+    // Only called for test
     CopySetInfo(CopySetKey id,
                 EpochType epoch,
                 ChunkServerIdType leader,
@@ -104,10 +113,12 @@ struct CopySetInfo {
         this->epoch = epoch;
         this->leader = leader;
         this->peers = peers;
+        this->scaning = false;
+        this->lastScanSec = 0;
         this->configChangeInfo = info;
         this->statisticsInfo = statistics;
     }
-    CopySetInfo(const CopySetInfo &in);
+
     ~CopySetInfo();
 
     bool ContainPeer(ChunkServerIdType id) const;
@@ -122,6 +133,12 @@ struct CopySetInfo {
     ChunkServerIdType leader;
     std::vector<PeerInfo> peers;
 
+    // whether the current copyset is in scaning
+    bool scaning;
+
+    // timestamp for last scan (seconds)
+    LastScanSecType lastScanSec;
+
     // TODO(chaojie): add candidateInfo to Topology
     PeerInfo candidatePeerInfo;
     ConfigChangeInfo configChangeInfo;
@@ -131,7 +148,7 @@ struct CopySetInfo {
 struct ChunkServerInfo {
  public:
     ChunkServerInfo() :
-        leaderCount(0), diskCapacity(0), diskUsed(0), startUpTime(0) {}
+        startUpTime(0), leaderCount(0), diskCapacity(0), diskUsed(0) {}
     ChunkServerInfo(const PeerInfo &info, OnlineState state,
                     DiskState diskState, ChunkServerStatus status,
                     uint32_t leaderCount, uint64_t capacity, uint64_t used,
@@ -166,6 +183,14 @@ class TopoAdapter {
      * @return logical pool list
      */
     virtual std::vector<PoolIdType> GetLogicalpools() = 0;
+
+    /**
+     * @brief Get logical pool for specify logical pool id
+     * @return logical pool
+     */
+    virtual bool GetLogicalPool(
+        PoolIdType id,
+        ::curve::mds::topology::LogicalPool* lpool) = 0;
 
     /**
      * @brief Get_x_Info get info of specified x
@@ -324,6 +349,10 @@ class TopoAdapterImpl : public TopoAdapter {
                              std::shared_ptr<TopologyStat> stat);
 
     std::vector<PoolIdType> GetLogicalpools() override;
+
+    bool GetLogicalPool(
+        PoolIdType id,
+        ::curve::mds::topology::LogicalPool* lpool) override;
 
     bool GetCopySetInfo(
         const CopySetKey &id, CopySetInfo *info) override;

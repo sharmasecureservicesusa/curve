@@ -50,8 +50,8 @@ const char* kMdsConfPath = "./test/integration/unstable_test_mds.conf";
 const char* kCSConfPath = "./test/integration/unstable_test_cs.conf";
 const char* kClientConfPath = "./test/integration/unstable_test_client.conf";
 
-const char* kEtcdClientIpPort = "127.0.0.1:30000";
-const char* kEtcdPeerIpPort = "127.0.0.1:29999";
+const char* kEtcdClientIpPort = "127.0.0.1:21000";
+const char* kEtcdPeerIpPort = "127.0.0.1:20999";
 const char* kMdsIpPort = "127.0.0.1:30010";
 const char* kClientInflightNum = "6";
 const char* kLogPath = "./runlog/";
@@ -78,31 +78,31 @@ const std::vector<std::string> clientConfigOpts{
 };
 
 const std::vector<std::string> mdsConf{
-    std::string(" --confPath=") + kMdsConfPath,
-    std::string(" --mdsAddr=") + kMdsIpPort,
-    std::string(" --etcdAddr=") + kEtcdClientIpPort,
-    { " --log_dir=./runlog/mds" },
-    { " --stderrthreshold=3" }
+    std::string("--confPath=") + kMdsConfPath,
+    std::string("--mdsAddr=") + kMdsIpPort,
+    std::string("--etcdAddr=") + kEtcdClientIpPort,
+    { "--log_dir=./runlog/mds" },
+    { "--stderrthreshold=3" }
 };
 
 const std::vector<std::string> chunkserverConfTemplate{
-    { " -raft_sync_segments=true" },
-    std::string(" -conf=") + kCSConfPath,
-    { " -chunkServerPort=%d" },
-    { " -chunkServerStoreUri=local://./ttt/%d/" },
-    { " -chunkServerMetaUri=local://./ttt/%d/chunkserver.dat" },
-    { " -copySetUri=local://./ttt/%d/copysets" },
-    { " -raftSnapshotUri=curve://./ttt/%d/copysets" },
-    { " -raftLogUri=curve://./ttt/%d/copysets" },
-    { " -recycleUri=local://./ttt/%d/recycler" },
-    { " -chunkFilePoolDir=./ttt/%d/chunkfilepool/" },
-    { " -chunkFilePoolMetaPath=./ttt/%d/chunkfilepool.meta" },
-    { " -walFilePoolDir=./ttt/%d/walfilepool/" },
-    { " -walFilePoolMetaPath=./ttt/%d/walfilepool.meta" },
-    { " -mdsListenAddr=127.0.0.1:30010,127.0.0.1:30011,127.0.0.1:30012" },
-    { " -log_dir=./runlog/cs_%d" },
-    { " --stderrthreshold=3" }
-};
+    {"-raft_sync_segments=true"},
+    std::string("-conf=") + kCSConfPath,
+    {"-chunkServerPort=%d"},
+    {"-chunkServerStoreUri=local://./ttt/%d/"},
+    {"-chunkServerMetaUri=local://./ttt/%d/chunkserver.dat"},
+    {"-copySetUri=local://./ttt/%d/copysets"},
+    {"-raftSnapshotUri=curve://./ttt/%d/copysets"},
+    {"-raftLogUri=curve://./ttt/%d/copysets"},
+    {"-recycleUri=local://./ttt/%d/recycler"},
+    {"-chunkFilePoolDir=./ttt/%d/chunkfilepool/"},
+    {"-chunkFilePoolAllocatedPercent=0"},
+    {"-chunkFilePoolMetaPath=./ttt/%d/chunkfilepool.meta"},
+    {"-walFilePoolDir=./ttt/%d/walfilepool/"},
+    {"-walFilePoolMetaPath=./ttt/%d/walfilepool.meta"},
+    {"-mdsListenAddr=127.0.0.1:30010,127.0.0.1:30011,127.0.0.1:30012"},
+    {"-log_dir=./runlog/cs_%d"},
+    {"--stderrthreshold=3"}};
 
 const std::vector<int> chunkserverPorts{
     31000, 31001, 31010, 31011, 31020, 31021,
@@ -187,7 +187,7 @@ class UnstableCSModuleException : public ::testing::Test {
         pid_t pid = cluster->StartSingleEtcd(
             1, kEtcdClientIpPort, kEtcdPeerIpPort,
             std::vector<std::string>{
-                " --name module_exception_curve_unstable_cs" });
+                "--name=module_exception_curve_unstable_cs" });
         LOG(INFO) << "etcd 1 started on " << kEtcdClientIpPort << ":"
                   << kEtcdPeerIpPort << ", pid = " << pid;
         ASSERT_GT(pid, 0);
@@ -230,6 +230,10 @@ class UnstableCSModuleException : public ::testing::Test {
         system("rm -rf module_exception_curve_unstable_cs.etcd");
         system("rm -rf module_exception_curve_unstable_cs");
         system("rm -rf ttt");
+
+        ::unlink(kMdsConfPath);
+        ::unlink(kCSConfPath);
+        ::unlink(kClientConfPath);
     }
 
     static void StartAllChunkserver() {
@@ -311,9 +315,9 @@ TEST_F(UnstableCSModuleException, TestCommonReadAndWrite) {
 
     ::Create(filename.c_str(), &info, 10ull * 1024 * 1024 * 1024);
     int fd = ::Open(filename.c_str(), &info);
-    int ret = ::Read(fd, readBuff.get(), offset, length);
+    (void)::Read(fd, readBuff.get(), offset, length);
     LOG(INFO) << "Read finish, here";
-    ret = ::Write(fd, readBuff.get(), offset, length);
+    (void)::Write(fd, readBuff.get(), offset, length);
     LOG(INFO) << "Write finish, here";
 
     ::Close(fd);

@@ -33,14 +33,10 @@
 #include "proto/nameserver2.pb.h"
 #include "proto/topology.pb.h"
 #include "src/client/client_common.h"
-#include "src/client/config_info.h"
-#include "src/common/authenticator.h"
 #include "src/common/timeutility.h"
 
 namespace curve {
 namespace client {
-
-using curve::common::Authenticator;
 
 using curve::mds::OpenFileRequest;
 using curve::mds::OpenFileResponse;
@@ -58,6 +54,7 @@ using curve::mds::RecoverFileRequest;
 using curve::mds::RecoverFileResponse;
 using curve::mds::GetFileInfoRequest;
 using curve::mds::GetFileInfoResponse;
+using curve::mds::IncreaseFileEpochResponse;
 using curve::mds::DeleteSnapShotRequest;
 using curve::mds::DeleteSnapShotResponse;
 using curve::mds::ReFreshSessionRequest;
@@ -72,6 +69,10 @@ using curve::mds::CreateCloneFileRequest;
 using curve::mds::CreateCloneFileResponse;
 using curve::mds::SetCloneFileStatusRequest;
 using curve::mds::SetCloneFileStatusResponse;
+using curve::mds::GetOrAllocateSegmentRequest;
+using curve::mds::GetOrAllocateSegmentResponse;
+using curve::mds::DeAllocateSegmentRequest;
+using curve::mds::DeAllocateSegmentResponse;
 using curve::mds::CheckSnapShotStatusRequest;
 using curve::mds::CheckSnapShotStatusResponse;
 using curve::mds::ListSnapShotFileInfoRequest;
@@ -84,6 +85,10 @@ using curve::mds::topology::GetClusterInfoRequest;
 using curve::mds::topology::GetClusterInfoResponse;
 using curve::mds::topology::GetChunkServerInfoResponse;
 using curve::mds::topology::ListChunkServerResponse;
+using curve::mds::IncreaseFileEpochRequest;
+using curve::mds::IncreaseFileEpochResponse;
+using curve::mds::topology::ListPoolsetRequest;
+using curve::mds::topology::ListPoolsetResponse;
 
 extern const char* kRootUserName;
 
@@ -92,12 +97,6 @@ extern const char* kRootUserName;
 // 返回给调用者，有调用者处理
 class MDSClientBase {
  public:
-    /**
-     * @param: metaServerOpt为mdsclient的配置信息
-     * @return: 成功0， 否则-1
-     */
-    int Init(const MetaServerOption& metaServerOpt);
-
     /**
      * 打开文件
      * @param: filename是文件名
@@ -122,12 +121,7 @@ class MDSClientBase {
      * @param[in|out]: cntl既是入参，也是出参，返回RPC状态
      * @param[in]:channel是当前与mds建立的通道
      */
-    void CreateFile(const std::string& filename,
-                    const UserInfo_t& userinfo,
-                    size_t size,
-                    bool normalFile,
-                    const uint64_t stripeUnit,
-                    const uint64_t stripeCount,
+    void CreateFile(const CreateFileContext& context,
                     CreateFileResponse* response,
                     brpc::Controller* cntl,
                     brpc::Channel* channel);
@@ -159,6 +153,23 @@ class MDSClientBase {
                      GetFileInfoResponse* response,
                      brpc::Controller* cntl,
                      brpc::Channel* channel);
+
+    /**
+     * @brief Increase epoch and return chunkserver locations
+     *
+     * @param[in] filename  file name
+     * @param[in] userinfo  user info
+     * @param[out] response  rpc response
+     * @param[in,out] cntl  rpc cntl
+     * @param[in] channel  rpc channel
+     *
+     */
+     void IncreaseEpoch(const std::string& filename,
+                        const UserInfo_t& userinfo,
+                        IncreaseFileEpochResponse* response,
+                        brpc::Controller* cntl,
+                        brpc::Channel* channel);
+
     /**
      * 创建版本号为seq的快照
      * @param: userinfo是用户信息
@@ -274,6 +285,10 @@ class MDSClientBase {
                         brpc::Controller* cntl,
                         brpc::Channel* channel);
 
+    void ListPoolset(ListPoolsetResponse* response,
+                     brpc::Controller* cntl,
+                     brpc::Channel* channel);
+
     /**
      * 创建clone文件
      * @param source 克隆源文件名
@@ -296,6 +311,7 @@ class MDSClientBase {
                          uint32_t chunksize,
                          uint64_t stripeUnit,
                          uint64_t stripeCount,
+                         const std::string& poolset,
                          CreateCloneFileResponse* response,
                          brpc::Controller* cntl,
                          brpc::Channel* channel);
@@ -317,21 +333,29 @@ class MDSClientBase {
                             SetCloneFileStatusResponse* response,
                             brpc::Controller* cntl,
                             brpc::Channel* channel);
+
     /**
-     * 获取segment的chunk信息，并更新到Metacache
-     * @param: allocate为true的时候mds端发现不存在就分配，为false的时候不分配
-     * @param: offset为文件整体偏移
-     * @param: fi是当前文件的基本信息
-     * @param[out]: response为该rpc的response，提供给外部处理
-     * @param[in|out]: cntl既是入参，也是出参，返回RPC状态
-     * @param[in]:channel是当前与mds建立的通道
+     * Get or Alloc SegmentInfo，and update to Metacache
+     * @param: allocate  ture for allocate, false for get only
+     * @param: offset  segment start offset
+     * @param: fi file info
+     * @param: fEpoch  file epoch info
+     * @param[out]: reponse  rpc response
+     * @param[in|out]: cntl  rpc controller
+     * @param[in]:channel  rpc channel
      */
     void GetOrAllocateSegment(bool allocate,
                               uint64_t offset,
                               const FInfo_t* fi,
+                              const FileEpoch_t *fEpoch,
                               GetOrAllocateSegmentResponse* response,
                               brpc::Controller* cntl,
                               brpc::Channel* channel);
+
+    void DeAllocateSegment(const FInfo* fileInfo, uint64_t segmentOffset,
+                           DeAllocateSegmentResponse* response,
+                           brpc::Controller* cntl, brpc::Channel* channel);
+
     /**
      * @brief 重名文件
      * @param:userinfo 用户信息
@@ -459,7 +483,7 @@ class MDSClientBase {
      * 为不同的request填充user信息
      * @param: request是待填充的变量指针
      */
-    template <class T>
+    template <typename T>
     void FillUserInfo(T* request, const UserInfo_t& userinfo) {
         uint64_t date = curve::common::TimeUtility::GetTimeofDayUs();
         request->set_owner(userinfo.owner);
@@ -473,9 +497,6 @@ class MDSClientBase {
     }
 
     std::string CalcSignature(const UserInfo& userinfo, uint64_t date) const;
-
-    // 当前模块的初始化option配置
-    MetaServerOption metaServerOpt_;
 };
 
 }   //  namespace client

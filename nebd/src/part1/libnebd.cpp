@@ -43,6 +43,21 @@ int nebd_lib_init() {
     return ret;
 }
 
+int nebd_lib_init_with_conf(const char* confPath) {
+    if (g_inited) {
+        return 0;
+    }
+
+    int ret = Init4Nebd(confPath);
+    if (ret != 0) {
+        return ret;
+    }
+
+    g_inited = true;
+
+    return ret;
+}
+
 int nebd_lib_uninit() {
     if (g_inited) {
         Uninit4Nebd();
@@ -53,7 +68,11 @@ int nebd_lib_uninit() {
 }
 
 int nebd_lib_open(const char* filename) {
-    return Open4Nebd(filename);
+    return Open4Nebd(filename, nullptr);
+}
+
+int nebd_lib_open_with_flags(const char* filename, const NebdOpenFlags* flags) {
+    return Open4Nebd(filename, flags);
 }
 
 int nebd_lib_close(int fd) {
@@ -61,11 +80,19 @@ int nebd_lib_close(int fd) {
 }
 
 int nebd_lib_pread(int fd, void* buf, off_t offset, size_t length) {
+    (void)fd;
+    (void)buf;
+    (void)offset;
+    (void)length;
     // not support sync read
     return -1;
 }
 
 int nebd_lib_pwrite(int fd, const void* buf, off_t offset, size_t length) {
+    (void)fd;
+    (void)buf;
+    (void)offset;
+    (void)length;
     // not support sync write
     return -1;
 }
@@ -83,11 +110,16 @@ int nebd_lib_aio_pwrite(int fd, NebdClientAioContext* context) {
 }
 
 int nebd_lib_sync(int fd) {
+    (void)fd;
     return 0;
 }
 
 int64_t nebd_lib_filesize(int fd) {
     return GetFileSize4Nebd(fd);
+}
+
+int64_t nebd_lib_blocksize(int fd) {
+    return GetBlockSize4Nebd(fd);
 }
 
 int nebd_lib_resize(int fd, int64_t size) {
@@ -104,6 +136,10 @@ int64_t nebd_lib_getinfo(int fd) {
 
 int nebd_lib_invalidcache(int fd) {
     return InvalidCache4Nebd(fd);
+}
+
+void nebd_lib_init_open_flags(NebdOpenFlags* flags) {
+    flags->exclusive = 1;
 }
 
 }  // extern "C"

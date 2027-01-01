@@ -77,9 +77,9 @@ int RequestSender::ReadChunk(const ChunkIDInfo& idinfo,
                              uint64_t sn,
                              off_t offset,
                              size_t length,
-                             uint64_t appliedindex,
                              const RequestSourceInfo& sourceInfo,
                              ClientClosure *done) {
+    (void)sn;
     brpc::ClosureGuard doneGuard(done);
     brpc::Controller *cntl = new brpc::Controller();
     ChunkResponse *response = new ChunkResponse();
@@ -100,10 +100,6 @@ int RequestSender::ReadChunk(const ChunkIDInfo& idinfo,
         request.set_clonefileoffset(sourceInfo.cloneFileOffset);
     }
 
-    if (iosenderopt_.chunkserverEnableAppliedIndexRead && appliedindex > 0) {
-        request.set_appliedindex(appliedindex);
-    }
-
     ChunkService_Stub stub(&channel_);
     stub.ReadChunk(cntl, &request, response, doneGuard.release());
 
@@ -111,6 +107,8 @@ int RequestSender::ReadChunk(const ChunkIDInfo& idinfo,
 }
 
 int RequestSender::WriteChunk(const ChunkIDInfo& idinfo,
+                              uint64_t fileId,
+                              uint64_t epoch,
                               uint64_t sn,
                               const butil::IOBuf& data,
                               off_t offset,
@@ -135,6 +133,10 @@ int RequestSender::WriteChunk(const ChunkIDInfo& idinfo,
     request.set_sn(sn);
     request.set_offset(offset);
     request.set_size(length);
+    request.set_fileid(fileId);
+    if (epoch != 0) {
+        request.set_epoch(epoch);
+    }
 
     if (sourceInfo.IsValid()) {
         request.set_clonefilesource(sourceInfo.cloneFileSource);
@@ -242,6 +244,8 @@ int RequestSender::CreateCloneChunk(const ChunkIDInfo& idinfo,
 
     ChunkService_Stub stub(&channel_);
     stub.CreateCloneChunk(cntl, &request, response, doneGuard.release());
+
+    return 0;
 }
 
 int RequestSender::RecoverChunk(const ChunkIDInfo& idinfo,
@@ -265,6 +269,8 @@ int RequestSender::RecoverChunk(const ChunkIDInfo& idinfo,
 
     ChunkService_Stub stub(&channel_);
     stub.RecoverChunk(cntl, &request, response, doneGuard.release());
+
+    return 0;
 }
 
 int RequestSender::ResetSender(ChunkServerID chunkServerId,

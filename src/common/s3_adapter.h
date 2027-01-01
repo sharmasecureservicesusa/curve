@@ -15,40 +15,50 @@
  */
 
 /*************************************************************************
-	> File Name: s3_adapter.h
-	> Author:
-	> Created Time: Mon Dec 10 14:30:12 2018
+    > File Name: s3_adapter.h
+    > Author:
+    > Created Time: Mon Dec 10 14:30:12 2018
  ************************************************************************/
 
 #ifndef SRC_COMMON_S3_ADAPTER_H_
 #define SRC_COMMON_S3_ADAPTER_H_
-#include <map>
-#include <string>
-#include <memory>
-#include <aws/core/utils/memory/AWSMemory.h>  //NOLINT
-#include <aws/core/Aws.h>   //NOLINT
-#include <aws/s3/S3Client.h>  //NOLINT
-#include <aws/core/client/ClientConfiguration.h>  //NOLINT
-#include <aws/core/auth/AWSCredentialsProvider.h>  //NOLINT
-#include <aws/s3/model/PutObjectRequest.h>  //NOLINT
-#include <aws/s3/model/CreateBucketRequest.h>  //NOLINT
-#include <aws/s3/model/DeleteBucketRequest.h>  //NOLINT
-#include <aws/s3/model/HeadBucketRequest.h>   //NOLINT
-#include <aws/s3/model/HeadObjectRequest.h>  //NOLINT
-#include <aws/s3/model/GetObjectRequest.h>  //NOLINT
-#include <aws/s3/model/DeleteObjectRequest.h>  //NOLINT
-#include <aws/s3/model/CreateMultipartUploadRequest.h>  //NOLINT
-#include <aws/s3/model/UploadPartRequest.h>  //NOLINT
+#include <aws/core/Aws.h>                                 //NOLINT
+#include <aws/core/auth/AWSCredentialsProvider.h>         //NOLINT
+#include <aws/core/client/ClientConfiguration.h>          //NOLINT
+#include <aws/core/http/HttpRequest.h>                    //NOLINT
+#include <aws/core/http/Scheme.h>                         //NOLINT
+#include <aws/core/utils/memory/AWSMemory.h>              //NOLINT
+#include <aws/core/utils/memory/stl/AWSString.h>          //NOLINT
+#include <aws/core/utils/memory/stl/AWSStringStream.h>    //NOLINT
+#include <aws/core/utils/threading/Executor.h>            //NOLINT
+#include <aws/s3/S3Client.h>                              //NOLINT
+#include <aws/s3/model/AbortMultipartUploadRequest.h>     //NOLINT
+#include <aws/s3/model/BucketLocationConstraint.h>        //NOLINT
 #include <aws/s3/model/CompleteMultipartUploadRequest.h>  //NOLINT
-#include <aws/s3/model/AbortMultipartUploadRequest.h>   //NOLINT
-#include <aws/core/http/HttpRequest.h>  //NOLINT
-#include <aws/s3/model/CompletedPart.h>  //NOLINT
-#include <aws/core/http/Scheme.h>  //NOLINT
-#include <aws/core/utils/memory/stl/AWSString.h>  //NOLINT
-#include <aws/core/utils/memory/stl/AWSStringStream.h>  //NOLINT
-#include <aws/s3/model/BucketLocationConstraint.h>  //NOLINT
-#include <aws/s3/model/CreateBucketConfiguration.h>  //NOLINT
-#include <aws/core/utils/threading/Executor.h> // NOLINT
+#include <aws/s3/model/CompletedPart.h>                   //NOLINT
+#include <aws/s3/model/CreateBucketConfiguration.h>       //NOLINT
+#include <aws/s3/model/CreateBucketRequest.h>             //NOLINT
+#include <aws/s3/model/CreateMultipartUploadRequest.h>    //NOLINT
+#include <aws/s3/model/Delete.h>                          //NOLINT
+#include <aws/s3/model/DeleteBucketRequest.h>             //NOLINT
+#include <aws/s3/model/DeleteObjectRequest.h>             //NOLINT
+#include <aws/s3/model/DeleteObjectsRequest.h>            //NOLINT
+#include <aws/s3/model/GetObjectRequest.h>                //NOLINT
+#include <aws/s3/model/HeadBucketRequest.h>               //NOLINT
+#include <aws/s3/model/HeadObjectRequest.h>               //NOLINT
+#include <aws/s3/model/ObjectIdentifier.h>                //NOLINT
+#include <aws/s3/model/PutObjectRequest.h>                //NOLINT
+#include <aws/s3/model/UploadPartRequest.h>               //NOLINT
+
+#include <condition_variable>
+#include <cstdint>
+#include <list>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <utility>
+
 #include "src/common/configuration.h"
 #include "src/common/throttle.h"
 
@@ -56,33 +66,168 @@ namespace curve {
 namespace common {
 
 struct GetObjectAsyncContext;
+struct PutObjectAsyncContext;
 class S3Adapter;
 
-typedef std::function<void(const S3Adapter*,
-    const std::shared_ptr<GetObjectAsyncContext>&)>
-        GetObjectAsyncCallBack;
+struct S3AdapterOption {
+    std::string ak;
+    std::string sk;
+    std::string s3Address;
+    std::string bucketName;
+    std::string region;
+    int loglevel;
+    std::string logPrefix;
+    int scheme;
+    bool verifySsl;
+    std::string userAgent;
+    int maxConnections;
+    int connectTimeout;
+    int requestTimeout;
+    int asyncThreadNum;
+    uint64_t maxAsyncRequestInflightBytes;
+    uint64_t iopsTotalLimit;
+    uint64_t iopsReadLimit;
+    uint64_t iopsWriteLimit;
+    uint64_t bpsTotalMB;
+    uint64_t bpsReadMB;
+    uint64_t bpsWriteMB;
+    bool useVirtualAddressing;
+};
 
+struct S3InfoOption {
+    // should get from mds
+    std::string ak;
+    std::string sk;
+    std::string s3Address;
+    std::string bucketName;
+    uint64_t blockSize;
+    uint64_t chunkSize;
+    uint32_t objectPrefix;
+};
+
+void InitS3AdaptorOptionExceptS3InfoOption(Configuration *conf,
+                                           S3AdapterOption *s3Opt);
+
+void InitS3AdaptorOption(Configuration *conf, S3AdapterOption *s3Opt);
+
+using GetObjectAsyncCallBack = std::function<void(
+    const S3Adapter*, const std::shared_ptr<GetObjectAsyncContext>&)>;
+
+// get/put object context type
+enum class ContextType {
+    Unkown,  // should be default value
+    S3,
+    Disk,
+};
 struct GetObjectAsyncContext : public Aws::Client::AsyncCallerContext {
     std::string key;
-    char *buf;
+    char* buf;
     off_t offset;
     size_t len;
+    int retCode;  // >= 0 success, < 0 fail
+    uint32_t retry;
+    size_t actualLen;
     GetObjectAsyncCallBack cb;
-    int retCode;
+    butil::Timer timer;
+    ContextType type = ContextType::Unkown;
+
+    explicit GetObjectAsyncContext(
+        std::string key, char* buf, off_t offset, size_t len,
+        GetObjectAsyncCallBack cb =
+            [](const S3Adapter*,
+               const std::shared_ptr<GetObjectAsyncContext>&) {},
+        ContextType type = ContextType::Unkown)
+        : key(std::move(key)),
+          buf(buf),
+          offset(offset),
+          len(len),
+          cb(std::move(cb)),
+          type(type),
+          timer(butil::Timer::STARTED) {}
+};
+
+/*
+typedef std::function<void(const S3Adapter*,
+    const std::shared_ptr<PutObjectAsyncContext>&)>
+        PutObjectAsyncCallBack;
+*/
+using PutObjectAsyncCallBack =
+    std::function<void(const std::shared_ptr<PutObjectAsyncContext>&)>;
+
+struct PutObjectAsyncContext : public Aws::Client::AsyncCallerContext {
+    std::string key;
+    const char* buffer;
+    size_t bufferSize;
+    PutObjectAsyncCallBack cb;
+    butil::Timer timer;
+    int retCode;  // >= 0 success, < 0 fail
+    ContextType type;
+
+    explicit PutObjectAsyncContext(
+        std::string key, const char* buffer, size_t bufferSize,
+        PutObjectAsyncCallBack cb =
+            [](const std::shared_ptr<PutObjectAsyncContext>&) {},
+        ContextType type = ContextType::Unkown)
+        : key(std::move(key)),
+          buffer(buffer),
+          bufferSize(bufferSize),
+          cb(std::move(cb)),
+          type(type),
+          timer(butil::Timer::STARTED) {}
 };
 
 class S3Adapter {
  public:
-    S3Adapter() {}
-    virtual ~S3Adapter() {}
+    S3Adapter() {
+        clientCfg_ = nullptr;
+        s3Client_ = nullptr;
+        throttle_ = nullptr;
+    }
+    virtual ~S3Adapter() { Deinit(); }
     /**
      * 初始化S3Adapter
      */
     virtual void Init(const std::string &path);
     /**
+     * 初始化S3Adapter
+     * 但不包括 S3InfoOption
+     */
+    virtual void InitExceptFsS3Option(const std::string &path);
+    /**
+     * 初始化S3Adapter
+     */
+    virtual void Init(const S3AdapterOption &option);
+    /**
+     * @brief
+     *
+     * @details
+     */
+    virtual void SetS3Option(const S3InfoOption &fsS3Opt);
+
+    /**
      * 释放S3Adapter资源
      */
     virtual void Deinit();
+    /**
+     *  call aws sdk shutdown api
+     */
+    static void Shutdown();
+    /**
+     * reinit s3client with new AWSCredentials
+     */
+    virtual void Reinit(const S3AdapterOption &option);
+    /**
+     * get s3 ak
+     */
+    virtual std::string GetS3Ak();
+    /**
+     * get s3 sk
+     */
+    virtual std::string GetS3Sk();
+    /**
+     * get s3 endpoint
+     */
+    virtual std::string GetS3Endpoint();
     /**
      * 创建存储快照数据的桶（桶名称由配置文件指定，需要全局唯一）
      * @return: 0 创建成功/ -1 创建失败
@@ -98,9 +243,15 @@ class S3Adapter {
      * @return true 桶存在/ false 桶不存在
      */
     virtual bool BucketExist();
-    // Put object from buffer[bufferSize]
-    // int PutObject(const Aws::String &key, const void *buffer,
-    //        const int bufferSize);
+    /**
+     * 上传数据到对象存储
+     * @param 对象名
+     * @param 数据内容
+     * @param 数据内容大小
+     * @return:0 上传成功/ -1 上传失败
+     */
+    virtual int PutObject(const Aws::String &key, const char *buffer,
+                          const size_t bufferSize);
     // Get object to buffer[bufferSize]
     // int GetObject(const Aws::String &key, void *buffer,
     //        const int bufferSize);
@@ -111,6 +262,7 @@ class S3Adapter {
      * @return:0 上传成功/ -1 上传失败
      */
     virtual int PutObject(const Aws::String &key, const std::string &data);
+    virtual void PutObjectAsync(std::shared_ptr<PutObjectAsyncContext> context);
     /**
      * Get object from s3,
      * note：this function is only used for control plane to get small data,
@@ -129,7 +281,8 @@ class S3Adapter {
      * @param 读取的偏移
      * @param 读取的长度
      */
-    virtual int GetObject(const std::string &key, char *buf, off_t offset, size_t len);   //NOLINT
+    virtual int GetObject(const std::string &key, char *buf, off_t offset,
+                          size_t len);  // NOLINT
 
     /**
      * @brief 异步从对象存储读取数据
@@ -137,13 +290,14 @@ class S3Adapter {
      * @param context 异步上下文
      */
     virtual void GetObjectAsync(std::shared_ptr<GetObjectAsyncContext> context);
-
     /**
      * 删除对象
      * @param 对象名
      * @return: 0 删除成功/ -
      */
     virtual int DeleteObject(const Aws::String &key);
+
+    virtual int DeleteObjects(const std::list<Aws::String> &keyList);
     /**
      * 判断对象是否存在
      * @param 对象名
@@ -174,11 +328,9 @@ class S3Adapter {
      * @param 分片的数据内容
      * @return: 分片任务管理对象
      */
-    virtual Aws::S3::Model::CompletedPart UploadOnePart(const Aws::String &key,
-            const Aws::String uploadId,
-            int partNum,
-            int partSize,
-            const char* buf);
+    virtual Aws::S3::Model::CompletedPart
+    UploadOnePart(const Aws::String &key, const Aws::String &uploadId,
+                  int partNum, int partSize, const char *buf);
     /**
      * 完成分片上传任务
      * @param 对象名
@@ -186,8 +338,8 @@ class S3Adapter {
      * @管理分片上传任务的vector
      * @return 0 任务完成/ -1 任务失败
      */
-    virtual int CompleteMultiUpload(const Aws::String &key,
-                            const Aws::String &uploadId,
+    virtual int
+    CompleteMultiUpload(const Aws::String &key, const Aws::String &uploadId,
                         const Aws::Vector<Aws::S3::Model::CompletedPart> &cp_v);
     /**
      * 终止一个对象的分片上传任务
@@ -196,30 +348,117 @@ class S3Adapter {
      * @return 0 终止成功/ -1 终止失败
      */
     virtual int AbortMultiUpload(const Aws::String &key,
-                        const Aws::String &uploadId);
-    void SetBucketName(const Aws::String &name) {
-        bucketName_ = name;
-    }
-    Aws::String GetBucketName() {
-        return bucketName_;
-    }
+                                 const Aws::String &uploadId);
+    void SetBucketName(const Aws::String &name) { bucketName_ = name; }
+    Aws::String GetBucketName() { return bucketName_; }
+
+    Aws::Client::ClientConfiguration *GetConfig() { return clientCfg_; }
 
  private:
-    // S3服务器地址，由配置文件指定
+    class AsyncRequestInflightBytesThrottle {
+     public:
+        explicit AsyncRequestInflightBytesThrottle(uint64_t maxInflightBytes)
+            : maxInflightBytes_(maxInflightBytes), inflightBytes_(0), mtx_(),
+              cond_() {}
+
+        void OnStart(uint64_t len);
+        void OnComplete(uint64_t len);
+
+     private:
+        const uint64_t maxInflightBytes_;
+        uint64_t inflightBytes_;
+
+        std::mutex mtx_;
+        std::condition_variable cond_;
+    };
+
+ private:
+    // S3服务器地址
     Aws::String s3Address_;
-    // 用于用户认证的AK/SK，需要从对象存储的用户管理中申请，并在配置文件中指定
+    // 用于用户认证的AK/SK，需要从对象存储的用户管理中申请
     Aws::String s3Ak_;
     Aws::String s3Sk_;
-    // 对象的桶名，根据配置文件指定
+    // 对象的桶名
     Aws::String bucketName_;
-    // aws sdk的配置，同样由配置文件指定
-    Aws::SDKOptions *options_;
+    // aws sdk的配置
     Aws::Client::ClientConfiguration *clientCfg_;
     Aws::S3::S3Client *s3Client_;
     Configuration conf_;
 
     Throttle *throttle_;
+
+    std::unique_ptr<AsyncRequestInflightBytesThrottle> inflightBytesThrottle_;
 };
+
+class FakeS3Adapter : public S3Adapter {
+ public:
+    FakeS3Adapter() : S3Adapter() {}
+    virtual ~FakeS3Adapter() {}
+
+    bool BucketExist() override { return true; }
+
+    int PutObject(const Aws::String &key, const char *buffer,
+                  const size_t bufferSize) override {
+        (void)key;
+        (void)buffer;
+        (void)bufferSize;
+        return 0;
+    }
+
+    int PutObject(const Aws::String &key, const std::string &data) override {
+        (void)key;
+        (void)data;
+        return 0;
+    }
+
+    void
+    PutObjectAsync(std::shared_ptr<PutObjectAsyncContext> context) override {
+        context->retCode = 0;
+        context->timer.stop();
+        context->cb(context);
+    }
+
+    int GetObject(const Aws::String &key, std::string *data) override {
+        (void)key;
+        (void)data;
+        // just return 4M data
+        data->resize(4 * 1024 * 1024, '1');
+        return 0;
+    }
+
+    int GetObject(const std::string &key, char *buf, off_t offset,
+                  size_t len) override {
+        (void)key;
+        (void)offset;
+        // juset return len data
+        memset(buf, '1', len);
+        return 0;
+    }
+
+    void
+    GetObjectAsync(std::shared_ptr<GetObjectAsyncContext> context) override {
+        memset(context->buf, '1', context->len);
+        context->retCode = 0;
+        context->cb(this, context);
+    }
+
+    int DeleteObject(const Aws::String &key) override {
+        (void)key;
+        return 0;
+    }
+
+    int DeleteObjects(const std::list<Aws::String> &keyList) override {
+        (void)keyList;
+        return 0;
+    }
+
+    bool ObjectExist(const Aws::String &key) override {
+        (void)key;
+        return true;
+    }
+};
+
+
 }  // namespace common
 }  // namespace curve
 #endif  // SRC_COMMON_S3_ADAPTER_H_

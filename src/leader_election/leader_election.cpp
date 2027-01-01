@@ -31,7 +31,7 @@ using ::curve::common::Thread;
 
 namespace curve {
 namespace election {
-int LeaderElection::CampaginLeader() {
+int LeaderElection::CampaignLeader() {
     LOG(INFO) << opt_.leaderUniqueName << " start campaign leader prefix: "
         << realPrefix_;
 
@@ -85,6 +85,8 @@ int LeaderElection::ObserveLeader() {
     // 退出当前进程
     LOG(INFO) << "mds is existing due to the error of leader observation";
     raise(SIGTERM);
+
+    return -1;
 }
 }  // namespace election
 }  // namespace curve

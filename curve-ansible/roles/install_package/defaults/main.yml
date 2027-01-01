@@ -30,6 +30,8 @@ local_nbd_package_path: ../../nbd-package
 snapshot_clone_server_log_dir: /data/log/curve/snapshotclone
 local_snapshotcloneserver_package_path: ../curve-snapshotcloneserver
 local_monitor_package_path: ../../curve-monitor
+curvetab_path: /etc/curve
+curve_service_path: /etc/systemd/system
 
 local_snapshotcloneserver_nginx_package_path: ../curve-nginx
 snapshotcloneserver_nginx_dir: /etc/curve/nginx
@@ -43,6 +45,8 @@ etcd_download_dir: /tmp
 install_etcd_dir: /usr/bin
 
 download_dir: /tmp
-jemalloc_download_url: https://github.com/jemalloc/jemalloc/releases/download/3.6.0/jemalloc-3.6.0.tar.bz2
+# jemalloc_download_url: https://github.com/jemalloc/jemalloc/releases/download/3.6.0/jemalloc-3.6.0.tar.bz2
+jemalloc_download_url: https://curve-build.nos-eastchina1.126.net/jemalloc-3.6.0.tar.bz2
 lib_install_prefix: /usr/local
-daemon_download_url: http://libslack.org/daemon/download/daemon-0.6.4.tar.gz
+# daemon_download_url: http://libslack.org/daemon/download/daemon-0.6.4.tar.gz
+daemon_download_url: https://curve-build.nos-eastchina1.126.net/daemon-0.6.4.tar.gz

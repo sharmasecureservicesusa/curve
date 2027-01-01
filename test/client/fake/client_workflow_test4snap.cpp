@@ -56,7 +56,7 @@ std::condition_variable interfacecv;
 DECLARE_uint64(test_disk_size);
 
 using curve::client::UserInfo_t;
-using curve::client::ChunkServerAddr;
+using curve::client::PeerAddr;
 using curve::client::EndPoint;
 using curve::client::SegmentInfo;
 using curve::client::ChunkInfoDetail;
@@ -96,7 +96,6 @@ int main(int argc, char ** argv) {
     opt.ioOpt.ioSenderOpt.failRequestOpt.chunkserverOPMaxRetry = 3;
     opt.ioOpt.ioSenderOpt.failRequestOpt.chunkserverOPRetryIntervalUS = 500;
     opt.ioOpt.metaCacheOpt.metacacheGetLeaderRetry = 3;
-    opt.ioOpt.ioSenderOpt.chunkserverEnableAppliedIndexRead = 1;
     opt.ioOpt.ioSplitOpt.fileIOSplitMaxSizeKB = 64;
     opt.loginfo.logLevel = 0;
 

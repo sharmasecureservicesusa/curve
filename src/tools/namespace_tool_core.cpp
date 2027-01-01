@@ -21,8 +21,8 @@
  */
 #include "src/tools/namespace_tool_core.h"
 
-DEFINE_string(userName, "root", "owner of the file");
-DEFINE_string(password, "root_password", "password of administrator");
+DEFINE_string(userName, "", "owner of the file");
+DEFINE_string(password, "", "password of administrator");
 
 namespace curve {
 namespace tool {
@@ -60,11 +60,14 @@ int NameSpaceToolCore::DeleteFile(const std::string& fileName,
     return client_->DeleteFile(fileName, forcedelete);
 }
 
-int NameSpaceToolCore::CreateFile(const std::string& fileName,
-                                  uint64_t length) {
-    return client_->CreateFile(fileName, length);
+int NameSpaceToolCore::CreateFile(const CreateFileContext& ctx) {
+    return client_->CreateFile(ctx);
 }
 
+int NameSpaceToolCore::ExtendVolume(const std::string& fileName,
+                                     uint64_t newSize) {
+    return client_->ExtendVolume(fileName, newSize);
+}
 int NameSpaceToolCore::GetAllocatedSize(const std::string& fileName,
                                         uint64_t* allocSize,
                                         AllocMap* allocMap) {
@@ -125,30 +128,51 @@ int NameSpaceToolCore::GetFileSegments(const std::string& fileName,
     return 0;
 }
 
-int NameSpaceToolCore::CleanRecycleBin(const std::string& dirName) {
+int NameSpaceToolCore::CleanRecycleBin(const std::string& dirName,
+                                       const uint64_t expireTime) {
     std::vector<FileInfo> files;
     int res = client_->ListDir(curve::mds::RECYCLEBINDIR, &files);
     if (res != 0) {
         std::cout << "List RecycleBin fail!" << std::endl;
         return -1;
     }
-    bool success = true;
-    for (const auto& fileInfo : files) {
-        std::string fileName = curve::mds::RECYCLEBINDIR + "/"
-                                + fileInfo.filename();
-        // 如果指定了dirName，就只删除原来在这个目录下的文件
-        if (!dirName.empty()) {
-            std::string originPath = fileInfo.originalfullpathname();
-            if (originPath.find(dirName) != 0) {
-                continue;
-            }
+
+    auto needDelete = [](const FileInfo &fileInfo,
+                         uint64_t now,
+                         uint64_t expireTime) -> bool {
+        auto filename = fileInfo.filename();
+        std::vector<std::string> items;
+        ::curve::common::SplitString(filename, "-", &items);
+
+        uint64_t dtime;
+        auto n = items.size();
+        auto id = std::to_string(fileInfo.id());
+        if (n >= 2 && items[n - 2] == id
+            && ::curve::common::StringToUll(items[n - 1], &dtime)
+            && now - dtime < expireTime) {
+            return false;
         }
-        res = client_->DeleteFile(fileName, true);
+
+        return true;
+    };
+
+    bool success = true;
+    uint64_t now = ::curve::common::TimeUtility::GetTimeofDaySec();
+    for (const auto& fileInfo : files) {
+        auto originPath = fileInfo.originalfullpathname();
+        if (!::curve::common::IsSubPath(dirName, originPath) ||
+            !needDelete(fileInfo, now, expireTime)) {
+            continue;
+        }
+
+        auto filename = curve::mds::RECYCLEBINDIR + "/" + fileInfo.filename();
+        res = client_->DeleteFile(filename, true);
         if (res != 0) {
-            std::cout << "DeleteFile " << fileName << " fail!" << std::endl;
+            std::cout << "Delete " << filename << " fail!" << std::endl;
             success = false;
         }
     }
+
     if (success) {
         std::cout << "CleanRecycleBin success!" << std::endl;
         return 0;
@@ -175,7 +199,7 @@ int NameSpaceToolCore::UpdateFileThrottle(const std::string& fileName,
     params.set_limit(limit);
     params.set_type(type);
     if (burst >= 0) {
-        if (burst < limit) {
+        if (burst < static_cast<int64_t>(limit)) {
             std::cout << "burst should greater equal to limit" << std::endl;
             return -1;
         }
@@ -225,7 +249,7 @@ int NameSpaceToolCore::QueryChunkCopyset(const std::string& fileName,
         return -1;
     }
     uint64_t chunkIndex = (offset - segOffset) / segment.chunksize();
-    if (chunkIndex >= segment.chunks_size()) {
+    if (static_cast<int64_t>(chunkIndex) >= segment.chunks_size()) {
         std::cout << "ChunkIndex exceed chunks num in segment!" << std::endl;
         return -1;
     }
@@ -236,5 +260,13 @@ int NameSpaceToolCore::QueryChunkCopyset(const std::string& fileName,
     *copyset = std::make_pair(logicPoolId, copysetId);
     return 0;
 }
+
+int NameSpaceToolCore::ListPoolset(std::vector<PoolsetInfo>* poolsets) {
+    assert(poolsets != nullptr);
+    poolsets->clear();
+
+    return client_->ListPoolset(poolsets);
+}
+
 }  // namespace tool
 }  // namespace curve

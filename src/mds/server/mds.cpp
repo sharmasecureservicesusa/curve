@@ -21,19 +21,30 @@
  */
 
 #include <glog/logging.h>
+#include <map>
 #include "src/mds/server/mds.h"
 #include "src/mds/nameserver2/helper/namespace_helper.h"
 #include "src/mds/topology/topology_storge_etcd.h"
+#include "src/common/lru_cache.h"
+#include "src/common/namespace_define.h"
+#include "src/common/string_util.h"
+#include "src/common/fast_align.h"
+
+#include "absl/strings/str_split.h"
 
 using ::curve::mds::topology::TopologyStorageEtcd;
 using ::curve::mds::topology::TopologyStorageCodec;
+using ::curve::mds::topology::ChunkServerRegistInfoBuilder;
 
 namespace curve {
 namespace mds {
+
+using LRUCache = ::curve::common::LRUCache<std::string, std::string>;
+using CacheMetrics = ::curve::common::CacheMetrics;
+using ::curve::common::BLOCKSIZEKEY;
+using ::curve::common::CHUNKSIZEKEY;
+
 MDS::~MDS() {
-    if (etcdEndpoints_) {
-        delete etcdEndpoints_;
-    }
     if (fileLockManager_) {
         delete fileLockManager_;
     }
@@ -103,7 +114,7 @@ void MDS::StartCompaginLeader() {
     leaderElectionOp.etcdCli = etcdClient_;
     leaderElectionOp.campaginPrefix = "";
     InitLeaderElection(leaderElectionOp);
-    while (0 != leaderElection_->CampaginLeader()) {
+    while (0 != leaderElection_->CampaignLeader()) {
         LOG(INFO) << leaderElection_->GetLeaderName()
                   << " campaign for leader again";
     }
@@ -113,6 +124,11 @@ void MDS::StartCompaginLeader() {
 }
 
 void MDS::Init() {
+    LOG_IF(FATAL, !CheckOrInsertBlockSize(etcdClient_.get()))
+        << "Check or insert block size failed";
+    LOG_IF(FATAL, !CheckOrInsertChunkSize(etcdClient_.get()))
+        << "Check or insert chunk size failed";
+
     InitSegmentAllocStatistic(options_.retryInterTimes,
                               options_.periodicPersistInterMs);
     InitNameServerStorage(options_.mdsCacheCount);
@@ -120,8 +136,8 @@ void MDS::Init() {
     InitTopologyStat();
     InitTopologyChunkAllocator(options_.topologyOption);
     InitTopologyMetricService(options_.topologyOption);
-    InitTopologyServiceManager(options_.topologyOption);
     InitCurveFS(options_.curveFSOptions);
+    InitTopologyServiceManager(options_.topologyOption);
     InitCoordinator();
     InitHeartbeatManager();
 
@@ -144,6 +160,9 @@ void MDS::Run() {
     LOG_IF(FATAL, !cleanManager_->Start()) << "start cleanManager fail.";
     // recover unfinished tasks
     cleanManager_->RecoverCleanTasks();
+
+    cleanDiscardSegmentTask_->Start();
+
     // start scheduler module
     coordinator_->Run();
     // start brpc server
@@ -166,6 +185,8 @@ void MDS::Stop() {
 
     kCurveFS.Uninit();
 
+    cleanDiscardSegmentTask_->Stop();
+
     cleanManager_->Stop();
 
     topologyMetricService_->Stop();
@@ -178,14 +199,23 @@ void MDS::Stop() {
 }
 
 void MDS::InitEtcdConf(EtcdConf* etcdConf) {
-    std::string endpoint;
-    conf_->GetValueFatalIfFail("mds.etcd.endpoint", &endpoint);
-    etcdEndpoints_ = new char[endpoint.size()];
-    etcdConf->Endpoints = etcdEndpoints_;
-    std::memcpy(etcdConf->Endpoints, endpoint.c_str(), endpoint.size());
-    etcdConf->len = endpoint.size();
+    conf_->GetValueFatalIfFail("mds.etcd.endpoint", &etcdEndpoints_);
+    etcdConf->len = etcdEndpoints_.size();
+    etcdConf->Endpoints = &etcdEndpoints_[0];
     conf_->GetValueFatalIfFail(
         "mds.etcd.dailtimeoutMs", &etcdConf->DialTimeout);
+    // etcd auth config
+    bool authEnable = false;
+    conf_->GetBoolValue("etcd.auth.enable", &authEnable);
+    etcdConf->authEnable = authEnable ? 1 : 0;
+    if (authEnable) {
+        conf_->GetValueFatalIfFail("etcd.auth.username", &etcdUsername_);
+        etcdConf->username = &etcdUsername_[0];
+        etcdConf->usernameLen = etcdUsername_.size();
+        conf_->GetValueFatalIfFail("etcd.auth.password", &etcdPassword_);
+        etcdConf->password = &etcdPassword_[0];
+        etcdConf->passwordLen = etcdPassword_.size();
+    }
 }
 
 void MDS::StartServer() {
@@ -233,11 +263,12 @@ void MDS::InitEtcdClient(const EtcdConf& etcdConf,
     auto res = etcdClient_->Init(etcdConf, etcdTimeout, retryTimes);
     LOG_IF(FATAL, res != EtcdErrCode::EtcdOK)
         << "init etcd client err! "
-        << "etcdaddr: " << etcdConf.Endpoints
+        << "etcdaddr: " << std::string(etcdConf.Endpoints, etcdConf.len)
         << ", etcdaddr len: " << etcdConf.len
         << ", etcdtimeout: " << etcdConf.DialTimeout
         << ", operation timeout: " << etcdTimeout
-        << ", etcd retrytimes: " << retryTimes;
+        << ", etcd retrytimes: " << retryTimes
+        << ", auth enable = " << etcdConf.authEnable;
 
 
     std::string out;
@@ -247,11 +278,12 @@ void MDS::InitEtcdClient(const EtcdConf& etcdConf,
         << "Run mds err. Check if etcd is running.";
 
     LOG(INFO) << "init etcd client ok! "
-            << "etcdaddr: " << etcdConf.Endpoints
+            << "etcdaddr: " << std::string(etcdConf.Endpoints, etcdConf.len)
             << ", etcdaddr len: " << etcdConf.len
             << ", etcdtimeout: " << etcdConf.DialTimeout
             << ", operation timeout: " << etcdTimeout
-            << ", etcd retrytimes: " << retryTimes;
+            << ", etcd retrytimes: " << retryTimes
+            << ", auth enable = " << etcdConf.authEnable;
 }
 
 void MDS::InitLeaderElection(const LeaderElectionOptions& leaderElectionOp) {
@@ -351,9 +383,15 @@ void MDS::InitTopologyServiceManager(const TopologyOption& option) {
 
     LOG(INFO) << "init copysetManager success.";
     // init TopologyServiceManager
+
+    auto registerInfoBuilder =
+        std::make_shared<ChunkServerRegistInfoBuilderImpl>(&kCurveFS);
     topologyServiceManager_ =
         std::make_shared<TopologyServiceManager>(topology_,
-        copysetManager);
+        topologyStat_,
+        topologyChunkAllocator_,
+        copysetManager,
+        registerInfoBuilder);
     topologyServiceManager_->Init(option);
     LOG(INFO) << "init topologyServiceManager success.";
 }
@@ -375,15 +413,20 @@ void MDS::InitCopysetOption(CopysetOption *copysetOption) {
 
 
 void MDS::InitTopologyChunkAllocator(const TopologyOption& option) {
+    std::shared_ptr<ChunkFilePoolAllocHelp> chunkFilePoolAllocHelp_ =
+          std::make_shared<ChunkFilePoolAllocHelp>();
     topologyChunkAllocator_ =
           std::make_shared<TopologyChunkAllocatorImpl>(topology_,
-               segmentAllocStatistic_, option);
+               segmentAllocStatistic_, topologyStat_,
+                chunkFilePoolAllocHelp_, option);
     LOG(INFO) << "init topologyChunkAllocator success.";
 }
 
 void MDS::InitNameServerStorage(int mdsCacheCount) {
     // init LRUCache
-    auto cache = std::make_shared<LRUCache>(mdsCacheCount);
+
+    auto cache = std::make_shared<LRUCache>(mdsCacheCount,
+        std::make_shared<CacheMetrics>("mds_nameserver_cache_metric"));
     LOG(INFO) << "init LRUCache success.";
 
     // init NameServerStorage
@@ -421,6 +464,17 @@ void MDS::InitCurveFS(const CurveFSOption& curveFSOptions) {
 
     // init clean manager
     InitCleanManager();
+
+    // init clean discard segment task
+    uint32_t scanDiscardTaskIntervalMs = 0;
+    if (!conf_->GetUInt32Value("mds.segment.discard.scanIntevalMs",
+                               &scanDiscardTaskIntervalMs)) {
+        LOG(FATAL) << "Load mds.segment.discard.scanIntevalMs from config "
+                      "file failed";
+    }
+
+    cleanDiscardSegmentTask_ = std::make_shared<CleanDiscardSegmentTask>(
+        cleanManager_, nameServerStorage_, scanDiscardTaskIntervalMs);
 
     // init FileRecordManager
     auto fileRecordManager = std::make_shared<FileRecordManager>();
@@ -471,19 +525,38 @@ void MDS::InitThrottleOption(ThrottleOption* option) {
 void MDS::InitCurveFSOptions(CurveFSOption *curveFSOptions) {
     conf_->GetValueFatalIfFail(
         "mds.curvefs.defaultChunkSize", &curveFSOptions->defaultChunkSize);
+    g_chunk_size = curveFSOptions->defaultChunkSize;
+
     conf_->GetValueFatalIfFail(
         "mds.curvefs.defaultSegmentSize", &curveFSOptions->defaultSegmentSize);
     conf_->GetValueFatalIfFail(
         "mds.curvefs.minFileLength", &curveFSOptions->minFileLength);
     conf_->GetValueFatalIfFail(
         "mds.curvefs.maxFileLength", &curveFSOptions->maxFileLength);
-    FileRecordOptions fileRecordOptions;
+    conf_->GetValueFatalIfFail("mds.curvefs.blockSize", &g_block_size);
+
+    if (g_block_size != 4096 && g_block_size != 512) {
+        LOG(FATAL) << "mds.curvefs.blockSize only supports 512 and 4096";
+    }
+
     InitFileRecordOptions(&curveFSOptions->fileRecordOptions);
 
-    RootAuthOption authOptions;
     InitAuthOptions(&curveFSOptions->authOptions);
 
     InitThrottleOption(&curveFSOptions->throttleOption);
+
+    LOG_IF(FATAL, !ParsePoolsetRules(conf_->GetStringValue("mds.poolset.rules"),
+                                     &curveFSOptions->poolsetRules))
+            << "Fail to parse poolset rules";
+}
+
+void MDS::InitDLockOption(std::shared_ptr<DLockOpts> dlockOpts) {
+    conf_->GetValueFatalIfFail(
+        "mds.etcd.retry.times", &dlockOpts->retryTimes);
+    conf_->GetValueFatalIfFail(
+        "mds.etcd.dlock.timeoutMs", &dlockOpts->ctx_timeoutMS);
+    conf_->GetValueFatalIfFail(
+        "mds.etcd.dlock.ttlSec", &dlockOpts->ttlSec);
 }
 
 void MDS::InitCleanManager() {
@@ -501,8 +574,13 @@ void MDS::InitCleanManager() {
                                                  copysetClient,
                                                  segmentAllocStatistic_);
 
+    // init dlock options
+    auto dlockOpts = std::make_shared<DLockOpts>();
+    InitDLockOption(dlockOpts);
+
     cleanManager_ = std::make_shared<CleanManager>(cleanCore,
                                             taskManager, nameServerStorage_);
+    cleanManager_->InitDLockOptions(dlockOpts);
     LOG(INFO) << "init CleanManager success.";
 }
 
@@ -541,6 +619,8 @@ void MDS::InitScheduleOption(ScheduleOption *scheduleOption) {
         &scheduleOption->enableRecoverScheduler);
     conf_->GetValueFatalIfFail("mds.enable.replica.scheduler",
         &scheduleOption->enableReplicaScheduler);
+    conf_->GetValueFatalIfFail("mds.enable.scan.scheduler",
+        &scheduleOption->enableScanScheduler);
 
     conf_->GetValueFatalIfFail("mds.copyset.scheduler.intervalSec",
         &scheduleOption->copysetSchedulerIntervalSec);
@@ -550,6 +630,9 @@ void MDS::InitScheduleOption(ScheduleOption *scheduleOption) {
         &scheduleOption->recoverSchedulerIntervalSec);
     conf_->GetValueFatalIfFail("mds.replica.scheduler.intervalSec",
         &scheduleOption->replicaSchedulerIntervalSec);
+    conf_->GetValueFatalIfFail("mds.scan.scheduler.intervalSec",
+        &scheduleOption->scanSchedulerIntervalSec);
+
     conf_->GetValueFatalIfFail("mds.schduler.operator.concurrent",
         &scheduleOption->operatorConcurrent);
     conf_->GetValueFatalIfFail("mds.schduler.transfer.limitSec",
@@ -560,6 +643,9 @@ void MDS::InitScheduleOption(ScheduleOption *scheduleOption) {
         &scheduleOption->removePeerTimeLimitSec);
     conf_->GetValueFatalIfFail("mds.scheduler.change.limitSec",
         &scheduleOption->changePeerTimeLimitSec);
+    conf_->GetValueFatalIfFail("mds.scheduler.scan.limitSec",
+        &scheduleOption->scanPeerTimeLimitSec);
+
     conf_->GetValueFatalIfFail("mds.scheduler.copysetNumRangePercent",
         &scheduleOption->copysetNumRangePercent);
     conf_->GetValueFatalIfFail("mds.schduler.scatterWidthRangePerent",
@@ -568,6 +654,16 @@ void MDS::InitScheduleOption(ScheduleOption *scheduleOption) {
         &scheduleOption->chunkserverFailureTolerance);
     conf_->GetValueFatalIfFail("mds.scheduler.chunkserver.cooling.timeSec",
         &scheduleOption->chunkserverCoolingTimeSec);
+    conf_->GetValueFatalIfFail("mds.scheduler.scan.startHour",
+        &scheduleOption->scanStartHour);
+    conf_->GetValueFatalIfFail("mds.scheduler.scan.endHour",
+        &scheduleOption->scanEndHour);
+    conf_->GetValueFatalIfFail("mds.scheduler.scan.intervalSec",
+        &scheduleOption->scanIntervalSec);
+    conf_->GetValueFatalIfFail("mds.scheduler.scan.concurrent.per.pool",
+        &scheduleOption->scanConcurrentPerPool);
+    conf_->GetValueFatalIfFail("mds.scheduler.scan.concurrent.per.chunkserver",
+        &scheduleOption->scanConcurrentPerChunkserver);
 }
 
 void MDS::InitHeartbeatManager() {
@@ -592,5 +688,85 @@ void MDS::InitHeartbeatOption(HeartbeatOption* heartbeatOption) {
     conf_->GetValueFatalIfFail("mds.heartbeat.clean_follower_afterMs",
                         &heartbeatOption->cleanFollowerAfterMs);
 }
+
+bool ParsePoolsetRules(const std::string& str,
+                       std::map<std::string, std::string>* rules) {
+    rules->clear();
+
+    if (str.empty()) {
+        return true;
+    }
+
+    for (absl::string_view sp : absl::StrSplit(str, ';')) {
+        rules->insert(absl::StrSplit(sp, ':'));
+    }
+
+    for (const auto& rule : *rules) {
+        const auto& key = rule.first;
+
+        if (key.empty() || key.front() != '/' || key.back() != '/') {
+            LOG(ERROR) << "Invalid poolset rules, key must starts and ends "
+                          "with `/`, rules: `"
+                       << str << "`";
+            return false;
+        }
+    }
+
+    return true;
+}
+
+namespace {
+bool CheckOrInsertValue(EtcdClientImp* etcdclient,
+                        const std::string& key,
+                        uint32_t expected) {
+    std::string value;
+    auto err = etcdclient->Get(key, &value);
+
+    switch (err) {
+        case EtcdErrCode::EtcdOK: {
+            uint32_t val = 0;
+            if (!curve::common::StringToUl(value, &val)) {
+                LOG(WARNING) << "Convert failed, raw value "
+                                "from etcd is: "
+                             << value;
+                return false;
+            }
+
+            if (val != expected) {
+                LOG(WARNING) << "Key " << key << "`" << val
+                             << "` in etcd  is not identical with "
+                                "expected `"
+                             << expected << "`";
+                return false;
+            }
+
+            return true;
+        }
+        case EtcdErrCode::EtcdKeyNotExist: {
+            std::string value = std::to_string(expected);
+            err = etcdclient->Put(key, value);
+            if (err != EtcdErrCode::EtcdOK) {
+                LOG(WARNING) << "Put " << key << " `" << expected
+                             << "` to etcd failed, error: " << err;
+                return false;
+            }
+
+            return true;
+        }
+        default:
+            LOG(WARNING) << "Get " << key << " from etcd failed";
+            return false;
+    }
+}
+}  // namespace
+
+bool CheckOrInsertBlockSize(EtcdClientImp* etcdclient) {
+    return CheckOrInsertValue(etcdclient, BLOCKSIZEKEY, g_block_size);
+}
+
+bool CheckOrInsertChunkSize(EtcdClientImp* etcdclient) {
+    return CheckOrInsertValue(etcdclient, CHUNKSIZEKEY, g_chunk_size);
+}
+
 }  // namespace mds
 }  // namespace curve

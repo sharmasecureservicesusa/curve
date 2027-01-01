@@ -29,8 +29,10 @@
 #include "src/mds/nameserver2/chunk_allocator.h"
 #include "src/common/timeutility.h"
 #include "src/common/configuration.h"
+#include "src/common/string_util.h"
 #include "test/mds/nameserver2/fakes.h"
 #include "test/mds/nameserver2/mock/mock_clean_manager.h"
+#include "test/mds/nameserver2/mock/mock_chunk_allocate.h"
 #include "src/mds/nameserver2/clean_manager.h"
 #include "src/mds/nameserver2/clean_core.h"
 #include "src/mds/nameserver2/clean_task_manager.h"
@@ -50,11 +52,25 @@ using ::testing::AtLeast;
 using ::testing::SetArgPointee;
 using ::testing::DoAll;
 using ::testing::Invoke;
+using ::testing::Matcher;
 
 namespace curve {
 namespace mds {
 
+static const char* kDefaultPoolset = "default";
+
 class NameSpaceServiceTest : public ::testing::Test {
+ public:
+    struct RequestOption {
+        bool isRootUser = false;
+        bool forceDelete = false;
+
+        RequestOption() = default;
+
+        RequestOption(bool isRootUser, bool forceDelete)
+            : isRootUser(isRootUser), forceDelete(forceDelete) {}
+    };
+
  protected:
     void SetUp() override {
         // init the kcurvefs, use the fake element
@@ -116,7 +132,11 @@ class NameSpaceServiceTest : public ::testing::Test {
         ASSERT_EQ(curveFSOptions.maxFileLength, kCurveFS.GetMaxFileLength());
         DefaultSegmentSize = kCurveFS.GetDefaultSegmentSize();
         kMiniFileLength = kCurveFS.GetMinFileLength();
+        kMaxFileLength = kCurveFS.GetMaxFileLength();
         kCurveFS.Run();
+
+        ON_CALL(*topology_, GetPoolsetNameInCluster(_))
+            .WillByDefault(Return(std::vector<std::string>{kDefaultPoolset}));
 
         std::this_thread::sleep_for(std::chrono::microseconds(
             11 * fileRecordOptions.fileRecordExpiredTimeUs));
@@ -130,6 +150,91 @@ class NameSpaceServiceTest : public ::testing::Test {
         }
     }
 
+    template<typename T>
+    void SetRequestAuth(T* request, RequestOption option) {
+        uint64_t date = TimeUtility::GetTimeofDayUs();
+        request->set_date(date);
+
+        if (!option.isRootUser) {
+            request->set_owner("owner");
+        } else {
+            auto signature = Authenticator::CalcString2Signature(
+                Authenticator::GetString2Signature(date, authOptions.rootOwner),
+                authOptions.rootPassword);
+            request->set_owner(authOptions.rootOwner);
+            request->set_signature(signature);
+        }
+    }
+
+    bool CheckFilename(const std::string& filename, uint64_t dtime) {
+        // filename: file-14376-1620453738
+        std::vector<std::string> items;
+        ::curve::common::SplitString(filename, "-", &items);
+
+        uint64_t time;
+        auto n = items.size();
+        if (n <= 2 || !::curve::common::StringToUll(items[n - 1], &time)
+            || time < dtime || time - dtime > 1) {
+            LOG(INFO) << "unexpected filename: " << filename
+                      << ", dtime: " << dtime
+                      << ", time in file: " << time;
+            return false;
+        }
+        return true;
+    }
+
+    bool DeleteFile(const std::string& filename,
+                    RequestOption option,
+                    DeleteFileResponse* response) {
+        brpc::Controller cntl;
+        DeleteFileRequest request;
+
+        request.set_filename(filename);
+        request.set_forcedelete(option.forceDelete);
+        SetRequestAuth(&request, option);
+        stub_->DeleteFile(&cntl, &request, response, NULL);
+
+        if (cntl.Failed()) {
+            LOG(INFO) << "RPC error for DeleteFile: " << cntl.ErrorText();
+            return false;
+        }
+        return true;
+    }
+
+    bool GetFileInfo(const std::string& filename,
+                     RequestOption option,
+                     GetFileInfoResponse* response) {
+        brpc::Controller cntl;
+        GetFileInfoRequest request;
+
+        request.set_filename(filename);
+        SetRequestAuth(&request, option);
+        stub_->GetFileInfo(&cntl, &request, response, NULL);
+
+        if (cntl.Failed()) {
+            LOG(INFO) << "RPC error for GetFileInfo: " << cntl.ErrorText();
+            return false;
+        }
+        return true;
+    }
+
+    bool ListDir(const std::string& dirname,
+                 RequestOption option,
+                 ListDirResponse* response) {
+        brpc::Controller cntl;
+        ListDirRequest request;
+
+        request.set_filename(dirname);
+        SetRequestAuth(&request, option);
+        stub_->ListDir(&cntl, &request, response, NULL);
+
+        if (cntl.Failed()) {
+            LOG(INFO) << "RPC error for ListDir: " << cntl.ErrorText();
+            return false;
+        }
+        return true;
+    }
+
  public:
     std::shared_ptr<NameServerStorage> storage_;
     std::shared_ptr<InodeIDGenerator> inodeGenerator_;
@@ -139,13 +244,15 @@ class NameSpaceServiceTest : public ::testing::Test {
     std::shared_ptr<CleanTaskManager> cleanTaskManager_;
     std::shared_ptr<CleanManager> cleanManager_;
     std::shared_ptr<MockTopology> topology_;
-    std::shared_ptr<AllocStatistic> allocStatistic_;
+    std::shared_ptr<MockAllocStatistic> allocStatistic_;
     std::shared_ptr<FileRecordManager> fileRecordManager_;
+    std::shared_ptr<CurveFSService_Stub> stub_;
     struct FileRecordOptions fileRecordOptions;
     struct RootAuthOption authOptions;
     struct CurveFSOption curveFSOptions;
     uint64_t DefaultSegmentSize;
     uint64_t kMiniFileLength;
+    uint64_t kMaxFileLength;
 };
 
 TEST_F(NameSpaceServiceTest, test1) {
@@ -169,6 +276,10 @@ TEST_F(NameSpaceServiceTest, test1) {
 
     // test CreateFile
     // create /file1(owner1) , /file2(owner2), /dir/file3(owner3)
+    std::vector<PoolIdType> logicalPools{1, 2, 3};
+    EXPECT_CALL(*topology_, GetLogicalPoolInCluster(_))
+        .Times(AtLeast(1))
+        .WillRepeatedly(Return(logicalPools));
     CreateFileRequest request;
     CreateFileResponse response;
     brpc::Controller cntl;
@@ -206,6 +317,7 @@ TEST_F(NameSpaceServiceTest, test1) {
 
     cntl.Reset();
     request.set_filename("/dir");
+    request.set_poolset("");
     request.set_owner("owner3");
     request.set_date(TimeUtility::GetTimeofDayUs());
     request.set_filetype(INODE_DIRECTORY);
@@ -221,6 +333,7 @@ TEST_F(NameSpaceServiceTest, test1) {
 
     cntl.Reset();
     request.set_filename("/dir/file3");
+    request.set_poolset("");
     request.set_owner("owner3");
     request.set_date(TimeUtility::GetTimeofDayUs());
     request.set_filetype(INODE_PAGEFILE);
@@ -269,6 +382,7 @@ TEST_F(NameSpaceServiceTest, test1) {
     // 如果创建一个已经存在的文件，会创建失败kFileExists
     cntl.Reset();
     request.set_filename("/file2");
+    request.set_poolset("");
     request.set_owner("owner2");
     request.set_date(TimeUtility::GetTimeofDayUs());
     request.set_filetype(INODE_PAGEFILE);
@@ -319,6 +433,7 @@ TEST_F(NameSpaceServiceTest, test1) {
     request.set_date(TimeUtility::GetTimeofDayUs());
     request.set_filetype(INODE_APPENDECFILE);
     request.set_filelength(fileLength);
+
     cntl.set_log_id(3);  // set by user
     stub.CreateFile(&cntl, &request, &response, NULL);
     if (!cntl.Failed()) {
@@ -333,6 +448,7 @@ TEST_F(NameSpaceServiceTest, test1) {
     request.set_date(TimeUtility::GetTimeofDayUs());
     request.set_filetype(INODE_SNAPSHOT_PAGEFILE);
     request.set_filelength(fileLength);
+
     cntl.set_log_id(3);  // set by user
     stub.CreateFile(&cntl, &request, &response, NULL);
     if (!cntl.Failed()) {
@@ -1054,6 +1170,10 @@ TEST_F(NameSpaceServiceTest, snapshottests) {
 
 
     // test create file
+    std::vector<PoolIdType> logicalPools{1, 2, 3};
+    EXPECT_CALL(*topology_, GetLogicalPoolInCluster(_))
+        .Times(AtLeast(1))
+        .WillRepeatedly(Return(logicalPools));
     CreateFileRequest request;
     CreateFileResponse response;
 
@@ -1061,6 +1181,7 @@ TEST_F(NameSpaceServiceTest, snapshottests) {
     uint64_t fileLength = kMiniFileLength;
 
     request.set_filename("/file1");
+    request.set_poolset("");
     request.set_owner("owner1");
     request.set_date(TimeUtility::GetTimeofDayUs());
     request.set_filetype(INODE_PAGEFILE);
@@ -1306,6 +1427,10 @@ TEST_F(NameSpaceServiceTest, deletefiletests) {
     CurveFSService_Stub stub(&channel);
 
     // 先创建文件/file1，目录/dir1，文件/dir1/file2
+    std::vector<PoolIdType> logicalPools{1, 2, 3};
+    EXPECT_CALL(*topology_, GetLogicalPoolInCluster(_))
+        .Times(AtLeast(1))
+        .WillRepeatedly(Return(logicalPools));
     CreateFileRequest request;
     CreateFileResponse response;
 
@@ -1332,7 +1457,6 @@ TEST_F(NameSpaceServiceTest, deletefiletests) {
     request.set_date(TimeUtility::GetTimeofDayUs());
     request.set_filetype(INODE_DIRECTORY);
     request.set_filelength(0);
-
     cntl.set_log_id(3);  // set by user
     stub.CreateFile(&cntl, &request, &response, NULL);
     if (!cntl.Failed()) {
@@ -1552,6 +1676,7 @@ TEST_F(NameSpaceServiceTest, deletefiletests) {
     request3.set_owner("owner");
     request3.set_date(TimeUtility::GetTimeofDayUs());
 
+    auto dtime = TimeUtility::GetTimeofDaySec();
     stub.DeleteFile(&cntl, &request3, &response3, NULL);
     if (!cntl.Failed()) {
         ASSERT_EQ(response3.statuscode(), StatusCode::kOK);
@@ -1589,7 +1714,7 @@ TEST_F(NameSpaceServiceTest, deletefiletests) {
         ASSERT_EQ(listResponse.statuscode(), StatusCode::kOK);
         ASSERT_EQ(listResponse.fileinfo_size(), 1);
         FileInfo file = listResponse.fileinfo(0);
-        ASSERT_EQ(file.filename(), "file1-1");
+        ASSERT_TRUE(CheckFilename(file.filename(), dtime));  // file1-1-${dtime}
         ASSERT_EQ(file.filestatus(), FileStatus::kFileCreated);
         } else {
         ASSERT_TRUE(false);
@@ -1623,158 +1748,79 @@ TEST_F(NameSpaceServiceTest, deletefiletests) {
                           brpc::ClosureGuard doneGuard(done);
                     })));
 
-    cntl.Reset();
-    request3.set_filename("/dir1/file2");
-    request3.set_owner("owner");
-    request3.set_date(TimeUtility::GetTimeofDayUs());
+    stub_ = std::make_shared<CurveFSService_Stub>(&channel);
 
-    stub.DeleteFile(&cntl, &request3, &response3, NULL);
-    if (!cntl.Failed()) {
-        ASSERT_EQ(response3.statuscode(), StatusCode::kOK);
-    } else {
-        std::cout << cntl.ErrorText();
-        ASSERT_TRUE(false);
+    // Delete "/dir1/file2"
+    dtime = TimeUtility::GetTimeofDaySec();
+    {
+        RequestOption option;
+        DeleteFileResponse response;
+        ASSERT_TRUE(DeleteFile("/dir1/file2", option, &response));
+        ASSERT_EQ(response.statuscode(), StatusCode::kOK);
+
+        GetFileInfoResponse response2;
+        ASSERT_TRUE(GetFileInfo("/dir1/file2", option, &response2));
+        ASSERT_EQ(response2.statuscode(), StatusCode::kFileNotExists);
     }
 
-    cntl.Reset();
-    request1.set_filename("/dir1/file2");
-    request1.set_owner("owner");
-    request1.set_date(TimeUtility::GetTimeofDayUs());
-    stub.GetFileInfo(&cntl, &request1, &response1, NULL);
-    if (!cntl.Failed()) {
-        ASSERT_EQ(response1.statuscode(), StatusCode::kFileNotExists);
-    } else {
-        ASSERT_TRUE(false);
+    // Delete "/dir1"
+    {
+        RequestOption option;
+        DeleteFileResponse response;
+        ASSERT_TRUE(DeleteFile("/dir1", option, &response));
+        ASSERT_EQ(response.statuscode(), StatusCode::kOK);
+
+        GetFileInfoResponse response2;
+        ASSERT_TRUE(GetFileInfo("/dir1", option, &response2));
+        ASSERT_EQ(response2.statuscode(), StatusCode::kFileNotExists);
     }
 
-    cntl.Reset();
-    request3.set_filename("/dir1");
-    request3.set_owner("owner");
-    request3.set_date(TimeUtility::GetTimeofDayUs());
+    // List recycle bin
+    std::vector<std::string> dfiles;
+    {
+        RequestOption option(true, false);
+        ListDirResponse response;
+        ASSERT_TRUE(ListDir(RECYCLEBINDIR, option, &response));
+        ASSERT_EQ(response.statuscode(), StatusCode::kOK);
+        ASSERT_EQ(response.fileinfo_size(), 2);
 
-    stub.DeleteFile(&cntl, &request3, &response3, NULL);
-    if (!cntl.Failed()) {
-        ASSERT_EQ(response3.statuscode(), StatusCode::kOK);
-    } else {
-        std::cout << cntl.ErrorText();
-        ASSERT_TRUE(false);
-    }
-
-    cntl.Reset();
-    request1.set_filename("/dir1");
-    request1.set_owner("owner");
-    request1.set_date(TimeUtility::GetTimeofDayUs());
-    stub.GetFileInfo(&cntl, &request1, &response1, NULL);
-    if (!cntl.Failed()) {
-        ASSERT_EQ(response1.statuscode(), StatusCode::kFileNotExists);
-    } else {
-        ASSERT_TRUE(false);
-    }
-
-    // 查询垃圾箱
-    cntl.Reset();
-    date = TimeUtility::GetTimeofDayUs();
-    str2sig = Authenticator::GetString2Signature(date,
-                                            authOptions.rootOwner);
-    sig = Authenticator::CalcString2Signature(str2sig,
-                                            authOptions.rootPassword);
-    listRequest.set_signature(sig);
-    listRequest.set_filename(RECYCLEBINDIR);
-    listRequest.set_owner(authOptions.rootOwner);
-    listRequest.set_date(date);
-    stub.ListDir(&cntl, &listRequest, &listResponse, NULL);
-    if (!cntl.Failed()) {
-        ASSERT_EQ(listResponse.statuscode(), StatusCode::kOK);
-        FileInfo file = listResponse.fileinfo(0);
-        ASSERT_EQ(file.filename(), "file1-1");
-        ASSERT_EQ(listResponse.fileinfo(0).filestatus(),
-                                        FileStatus::kFileCreated);
-        ASSERT_EQ(listResponse.fileinfo(1).filestatus(),
-                                        FileStatus::kFileCreated);
-        ASSERT_EQ(listResponse.fileinfo_size(), 2);
-        } else {
-        ASSERT_TRUE(false);
-    }
-
-    // 从垃圾箱真正删除文件
-    cntl.Reset();
-    date = TimeUtility::GetTimeofDayUs();
-    str2sig = Authenticator::GetString2Signature(date,
-                                            authOptions.rootOwner);
-    sig = Authenticator::CalcString2Signature(str2sig,
-                                            authOptions.rootPassword);
-    request3.set_signature(sig);
-    request3.set_owner(authOptions.rootOwner);
-    request3.set_date(date);
-    request3.set_filename(RECYCLEBINDIR + "/" + "file1-1");
-    request3.set_forcedelete(true);
-
-    stub.DeleteFile(&cntl, &request3, &response3, NULL);
-    if (!cntl.Failed()) {
-        ASSERT_EQ(response3.statuscode(), StatusCode::kOK);
-    } else {
-        std::cout << cntl.ErrorText();
-        ASSERT_TRUE(false);
-    }
-
-    cntl.Reset();
-    date = TimeUtility::GetTimeofDayUs();
-    str2sig = Authenticator::GetString2Signature(date,
-                                            authOptions.rootOwner);
-    sig = Authenticator::CalcString2Signature(str2sig,
-                                            authOptions.rootPassword);
-    request3.set_signature(sig);
-    request3.set_owner(authOptions.rootOwner);
-    request3.set_date(date);
-    request3.set_filename(RECYCLEBINDIR + "/" + "file2-3");
-    request3.set_forcedelete(true);
-
-    stub.DeleteFile(&cntl, &request3, &response3, NULL);
-    if (!cntl.Failed()) {
-        ASSERT_EQ(response3.statuscode(), StatusCode::kOK);
-    } else {
-        std::cout << cntl.ErrorText();
-        ASSERT_TRUE(false);
-    }
-
-    attempts = 0;
-    while (attempts < 100) {
-        cntl.Reset();
-        date = TimeUtility::GetTimeofDayUs();
-        str2sig = Authenticator::GetString2Signature(date,
-                                            authOptions.rootOwner);
-        sig = Authenticator::CalcString2Signature(str2sig,
-                                            authOptions.rootPassword);
-        listRequest.set_signature(sig);
-        listRequest.set_filename(RECYCLEBINDIR);
-        listRequest.set_owner(authOptions.rootOwner);
-        listRequest.set_date(date);
-        stub.ListDir(&cntl, &listRequest, &listResponse, NULL);
-        if (!cntl.Failed() && listResponse.statuscode() == StatusCode::kOK) {
-            if (listResponse.fileinfo_size() == 0) {
-                break;
-            } else {
-                sleep(1);
-                ++attempts;
-            }
-        } else {
-            ASSERT_TRUE(false);
+        for (int i = 0; i < 2; i++) {
+            FileInfo file = response.fileinfo(i);
+            ASSERT_TRUE(CheckFilename(file.filename(), dtime));
+            ASSERT_EQ(response.fileinfo(i).filestatus(),
+                      FileStatus::kFileCreated);
+            dfiles.push_back(RECYCLEBINDIR + "/" + file.filename());
         }
     }
-    ASSERT_LE(attempts, 100) << "max attempts for list /RecycleBin exhausted";
 
-    // 删除文件时，如果文件名不满足要求，会返回失败
-    cntl.Reset();
-    request3.set_filename("/file1/");
-    request3.set_owner("owner");
-    request3.set_date(TimeUtility::GetTimeofDayUs());
+    // Force delete file in recycle bin, then list it
+    {
+        RequestOption option(true, true);
+        DeleteFileResponse response;
+        ASSERT_TRUE(DeleteFile(dfiles[0], option, &response));
+        ASSERT_TRUE(DeleteFile(dfiles[1], option, &response));
 
-    stub.DeleteFile(&cntl, &request3, &response3, NULL);
-    if (!cntl.Failed()) {
-        ASSERT_EQ(response3.statuscode(), StatusCode::kParaError);
-    } else {
-        std::cout << cntl.ErrorText();
-        ASSERT_TRUE(false);
+        // Wait for clean task done
+        ListDirResponse response2;
+        bool success = false;
+        for (int i = 1; i <= 100; i++) {
+            ASSERT_TRUE(ListDir(RECYCLEBINDIR, option, &response2));
+            if (0 == response2.fileinfo_size()) {
+                success = true;
+                break;
+            }
+            sleep(1);
+        }
+
+        ASSERT_TRUE(success) << "max attempts for list /RecycleBin exhausted";
+    }
+
+    // Delete file failed with invalid filename
+    {
+        RequestOption option;
+        DeleteFileResponse response;
+        ASSERT_TRUE(DeleteFile("/file1/", option, &response));
+        ASSERT_EQ(response.statuscode(), StatusCode::kParaError);
     }
 
     server.Stop(10);
@@ -1838,6 +1884,7 @@ TEST_F(NameSpaceServiceTest, clonetest) {
     request.set_date(TimeUtility::GetTimeofDayUs());
     request.set_owner("tom");
     request.set_clonesource("/sourcefile1");
+    request.set_poolset(kDefaultPoolset);
     cntl.set_log_id(1);
 
     stub.CreateCloneFile(&cntl, &request, &response, NULL);
@@ -1969,6 +2016,8 @@ TEST_F(NameSpaceServiceTest, FindFileMountPointTest) {
     std::string testFileName = "/test_filename";
     std::string testClientIP = "127.0.0.1";
     uint32_t testClientPort = 1234;
+    std::string testClientIP2 = "127.0.0.1";
+    uint32_t testClientPort2 = 1235;
 
     // start server
     NameSpaceService namespaceService(new FileLockManager(8));
@@ -1986,6 +2035,8 @@ TEST_F(NameSpaceServiceTest, FindFileMountPointTest) {
 
     fileRecordManager_->UpdateFileRecord(testFileName, "0.0.6", testClientIP,
                                          testClientPort);
+    fileRecordManager_->UpdateFileRecord(testFileName, "1.0.0", testClientIP2,
+                                         testClientPort2);
 
     CurveFSService_Stub stub(&channel);
 
@@ -1999,9 +2050,12 @@ TEST_F(NameSpaceServiceTest, FindFileMountPointTest) {
     stub.FindFileMountPoint(&cntl, &request, &response, NULL);
     if (!cntl.Failed()) {
         ASSERT_EQ(response.statuscode(), StatusCode::kOK);
+        ASSERT_EQ(2, response.clientinfo_size());
 
-        ASSERT_EQ(response.clientinfo().ip(), testClientIP);
-        ASSERT_EQ(response.clientinfo().port(), testClientPort);
+        ASSERT_EQ(response.clientinfo(0).ip(), testClientIP);
+        ASSERT_EQ(response.clientinfo(0).port(), testClientPort);
+        ASSERT_EQ(response.clientinfo(1).ip(), testClientIP2);
+        ASSERT_EQ(response.clientinfo(1).port(), testClientPort2);
     } else {
         LOG(INFO) << cntl.ErrorText();
         ASSERT_TRUE(false);
@@ -2076,6 +2130,10 @@ TEST_F(NameSpaceServiceTest, testRecoverFile) {
     CurveFSService_Stub stub(&channel);
 
     // create file /file1，dir /dir1 and file /dir1/file2
+    std::vector<PoolIdType> logicalPools{1, 2, 3};
+    EXPECT_CALL(*topology_, GetLogicalPoolInCluster(_))
+        .Times(AtLeast(1))
+        .WillRepeatedly(Return(logicalPools));
     CreateFileRequest createRequest;
     CreateFileResponse createResponse;
     brpc::Controller cntl;
@@ -2098,6 +2156,7 @@ TEST_F(NameSpaceServiceTest, testRecoverFile) {
     createRequest.set_date(TimeUtility::GetTimeofDayUs());
     createRequest.set_filetype(INODE_DIRECTORY);
     createRequest.set_filelength(0);
+
     stub.CreateFile(&cntl, &createRequest, &createResponse, NULL);
     if (!cntl.Failed()) {
         ASSERT_EQ(createResponse.statuscode(), StatusCode::kOK);
@@ -2111,6 +2170,7 @@ TEST_F(NameSpaceServiceTest, testRecoverFile) {
     createRequest.set_date(TimeUtility::GetTimeofDayUs());
     createRequest.set_filetype(INODE_PAGEFILE);
     createRequest.set_filelength(fileLength);
+
     stub.CreateFile(&cntl, &createRequest, &createResponse, NULL);
     if (!cntl.Failed()) {
         ASSERT_EQ(createResponse.statuscode(), StatusCode::kOK);
@@ -2199,6 +2259,7 @@ TEST_F(NameSpaceServiceTest, testRecoverFile) {
     // recover file successfully
     // 1. delete file /dir1/file2
     cntl.Reset();
+    auto dtime = TimeUtility::GetTimeofDaySec();
     DeleteFileRequest deleteRequest;
     DeleteFileResponse deleteResponse;
     deleteRequest.set_filename("/dir1/file2");
@@ -2229,7 +2290,7 @@ TEST_F(NameSpaceServiceTest, testRecoverFile) {
     if (!cntl.Failed()) {
         ASSERT_EQ(listResponse.statuscode(), StatusCode::kOK);
         FileInfo file = listResponse.fileinfo(0);
-        ASSERT_EQ(file.filename(), "file2-3");
+        ASSERT_TRUE(CheckFilename(file.filename(), dtime));  // file2-3-${dtime}
         ASSERT_EQ(file.owner(), "owner");
         ASSERT_EQ(file.originalfullpathname(), "/dir1/file2");
         ASSERT_EQ(file.filestatus(), FileStatus::kFileCreated);
@@ -2291,6 +2352,7 @@ TEST_F(NameSpaceServiceTest, testRecoverFile) {
     createRequest.set_date(TimeUtility::GetTimeofDayUs());
     createRequest.set_filetype(INODE_PAGEFILE);
     createRequest.set_filelength(fileLength);
+
     stub.CreateFile(&cntl, &createRequest, &createResponse, NULL);
     if (!cntl.Failed()) {
         ASSERT_EQ(createResponse.statuscode(), StatusCode::kOK);
@@ -2523,6 +2585,7 @@ TEST_F(NameSpaceServiceTest, testRecoverFile) {
     createCloneRequest.set_chunksize(curveFSOptions.defaultChunkSize);
     createCloneRequest.set_date(TimeUtility::GetTimeofDayUs());
     createCloneRequest.set_owner("owner");
+    createCloneRequest.set_poolset(kDefaultPoolset);
     createCloneRequest.set_clonesource("/sourcefile1");
     cntl.Reset();
     stub.CreateCloneFile(&cntl, &createCloneRequest,
@@ -2666,7 +2729,128 @@ TEST_F(NameSpaceServiceTest, testRecoverFile) {
     server.Join();
 }
 
+TEST_F(NameSpaceServiceTest, TestDeAllocateSegment) {
+    brpc::Server server;
+
+    NameSpaceService nameSpaceSerivce(new FileLockManager(13));
+
+    ASSERT_EQ(0, server.AddService(&nameSpaceSerivce,
+                                   brpc::SERVER_DOESNT_OWN_SERVICE));
+
+    brpc::ServerOptions opt;
+    opt.idle_timeout_sec = -1;
+    ASSERT_EQ(0, server.Start("127.0.0.1", {8900, 8999}, &opt));
+
+    // init channel
+    brpc::Channel channel;
+    ASSERT_EQ(channel.Init(server.listen_address(), nullptr), 0);
+
+    CurveFSService_Stub stub(&channel);
+    brpc::Controller cntl;
+    uint64_t fileLength = 100 * kGB;
+    std::string filename = "/TestDeAllocateSegment";
+    std::string owner = "curve";
+
+    // create file and allocate segment
+    {
+        std::vector<PoolIdType> logicalPools{1, 2, 3};
+         EXPECT_CALL(*topology_, GetLogicalPoolInCluster(_))
+         .Times(AtLeast(1))
+         .WillRepeatedly(Return(logicalPools));
+        CreateFileRequest createRequest;
+        CreateFileResponse createResponse;
+        createRequest.set_filename(filename);
+        createRequest.set_owner(owner);
+        createRequest.set_date(TimeUtility::GetTimeofDayUs());
+        createRequest.set_filetype(INODE_PAGEFILE);
+        createRequest.set_filelength(fileLength);
+
+        cntl.set_log_id(1);
+        stub.CreateFile(&cntl, &createRequest, &createResponse, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(StatusCode::kOK, createResponse.statuscode());
+
+        // allocate segment
+        cntl.Reset();
+        GetOrAllocateSegmentRequest allocateRequest;
+        GetOrAllocateSegmentResponse allocateResponse;
+
+        allocateRequest.set_filename(filename);
+        allocateRequest.set_offset(50ull * kGB);
+        allocateRequest.set_allocateifnotexist(true);
+        allocateRequest.set_owner(owner);
+        allocateRequest.set_date(TimeUtility::GetTimeofDayUs());
+
+        stub.GetOrAllocateSegment(&cntl, &allocateRequest, &allocateResponse,
+                                  nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(StatusCode::kOK, allocateResponse.statuscode());
+    }
+
+    // 1. filename not valid
+    {
+        cntl.Reset();
+        DeAllocateSegmentRequest request;
+        DeAllocateSegmentResponse response;
+
+        request.set_filename(filename + "/");
+        request.set_offset(0);
+        request.set_owner("curve");
+        request.set_date(TimeUtility::GetTimeofDayUs());
+
+        stub.DeAllocateSegment(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(StatusCode::kParaError, response.statuscode());
+    }
+
+    // 2. segment not allocated
+    {
+        cntl.Reset();
+        DeAllocateSegmentRequest request;
+        DeAllocateSegmentResponse response;
+
+        request.set_filename(filename);
+        request.set_offset(0);
+        request.set_owner(owner);
+        request.set_date(TimeUtility::GetTimeofDayUs());
+
+        stub.DeAllocateSegment(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(StatusCode::kSegmentNotAllocated, response.statuscode());
+    }
+
+    // 3. deallocate success
+    {
+        cntl.Reset();
+        DeAllocateSegmentRequest request;
+        DeAllocateSegmentResponse response;
+
+        request.set_filename(filename);
+        request.set_offset(50ull * kGB);
+        request.set_owner(owner);
+        request.set_date(TimeUtility::GetTimeofDayUs());
+
+        stub.DeAllocateSegment(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(StatusCode::kOK, response.statuscode());
+    }
+
+    // 4. retry rpc
+    {
+        cntl.Reset();
+        DeAllocateSegmentRequest request;
+        DeAllocateSegmentResponse response;
+
+        request.set_filename(filename);
+        request.set_offset(50ull * kGB);
+        request.set_owner(owner);
+        request.set_date(TimeUtility::GetTimeofDayUs());
+
+        stub.DeAllocateSegment(&cntl, &request, &response, nullptr);
+        ASSERT_FALSE(cntl.Failed());
+        ASSERT_EQ(StatusCode::kSegmentNotAllocated, response.statuscode());
+    }
+}
+
 }  // namespace mds
 }  // namespace curve
-
-

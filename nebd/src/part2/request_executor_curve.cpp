@@ -24,62 +24,92 @@
 
 #include <glog/logging.h>
 
+#include "nebd/proto/client.pb.h"
+
 namespace nebd {
 namespace server {
 
 using ::curve::client::UserInfo_t;
 
-std::string FileNameParser::Parse(const std::string& fileName) {
+const char* kSessionAttrKey = "session";
+const char* kOpenFlagsAttrKey = "openflags";
+
+curve::client::OpenFlags ConverToCurveOpenFlags(
+    const OpenFlags* flags, const std::string& confPath) {
+    curve::client::OpenFlags curveflags;
+    curveflags.confPath = confPath;
+    if (!flags) {
+        return curveflags;
+    } else {
+        if (flags->has_exclusive()) {
+            curveflags.exclusive = flags->exclusive();
+        }
+        return curveflags;
+    }
+}
+
+std::pair<std::string, std::string>
+FileNameParser::Parse(const std::string& fileName) {
+    std::string confPath;
     auto beginPos = fileName.find_first_of("/");
     if (beginPos == std::string::npos) {
         LOG(ERROR) << "error format fileName: " << fileName;
-        return "";
+        return std::make_pair("", "");
     }
     beginPos += 1;
 
     auto endPos = fileName.find_last_of(":");
     if (endPos == std::string::npos) {
         LOG(ERROR) << "error format fileName: " << fileName;
-        return "";
+        return std::make_pair("", "");
     }
 
     if (endPos < beginPos) {
         endPos = fileName.length();
+    } else if (endPos < fileName.length() - 1) {
+        confPath = fileName.substr(endPos + 1);
     }
 
     if (beginPos >= endPos) {
         LOG(ERROR) << "error format fileName: " << fileName;
-        return "";
+        return std::make_pair("", "");
     }
 
     auto length = endPos - beginPos;
     if (length <= 2) {
         LOG(ERROR) << "error format fileName: " << fileName;
-        return "";
+        return std::make_pair("", "");
     }
 
-    return fileName.substr(beginPos, length);
+    return std::make_pair(fileName.substr(beginPos, length), confPath);
 }
 
 void CurveRequestExecutor::Init(const std::shared_ptr<CurveClient> &client) {
     client_ = client;
 }
 
-std::shared_ptr<NebdFileInstance>
-CurveRequestExecutor::Open(const std::string& filename) {
-    std::string curveFileName = FileNameParser::Parse(filename);
-    if (curveFileName.empty()) {
+std::shared_ptr<NebdFileInstance> CurveRequestExecutor::Open(
+    const std::string& filename, const OpenFlags* openFlags) {
+    auto curveFileInfo = FileNameParser::Parse(filename);
+    if (curveFileInfo.first.empty()) {
         return nullptr;
     }
 
-    std::string sessionId;
-    int fd = client_->Open(curveFileName, &sessionId);
+    int fd = client_->Open(
+        curveFileInfo.first,
+        ConverToCurveOpenFlags(openFlags, curveFileInfo.second));
 
     if (fd >= 0) {
         auto curveFileInstance = std::make_shared<CurveFileInstance>();
         curveFileInstance->fd = fd;
-        curveFileInstance->fileName = curveFileName;
-        curveFileInstance->xattr["session"] = sessionId;
+        curveFileInstance->fileName = curveFileInfo.first;
+        curveFileInstance->xattr[kSessionAttrKey] = "";
+
+        if (openFlags) {
+            curveFileInstance->xattr[kOpenFlagsAttrKey] =
+                openFlags->SerializeAsString();
+        }
+
         return curveFileInstance;
     }
 
@@ -89,19 +119,34 @@ CurveRequestExecutor::Open(const std::string& filename) {
 std::shared_ptr<NebdFileInstance>
 CurveRequestExecutor::Reopen(const std::string& filename,
                              const ExtendAttribute& xattr) {
-    std::string curveFileName = FileNameParser::Parse(filename);
-    if (curveFileName.empty()) {
+    auto curveFileInfo = FileNameParser::Parse(filename);
+    if (curveFileInfo.first.empty()) {
         return nullptr;
     }
 
     std::string newSessionId;
-    std::string oldSessionId = xattr.at("session");
-    int fd = client_->ReOpen(curveFileName, oldSessionId, &newSessionId);
+    std::string oldSessionId = xattr.at(kSessionAttrKey);
+
+    OpenFlags flags;
+    if (xattr.count(kOpenFlagsAttrKey)) {
+        if (!flags.ParseFromString(xattr.at(kOpenFlagsAttrKey))) {
+            LOG(ERROR) << "Parse openflags failed";
+            return nullptr;
+        }
+    }
+
+    int fd = client_->ReOpen(
+        curveFileInfo.first,
+        ConverToCurveOpenFlags(&flags, curveFileInfo.second));
     if (fd >= 0) {
         auto curveFileInstance = std::make_shared<CurveFileInstance>();
         curveFileInstance->fd = fd;
-        curveFileInstance->fileName = curveFileName;
-        curveFileInstance->xattr["session"] = newSessionId;
+        curveFileInstance->fileName = curveFileInfo.first;
+        curveFileInstance->xattr[kSessionAttrKey] = newSessionId;
+        if (xattr.count(kOpenFlagsAttrKey)) {
+            curveFileInstance->xattr[kOpenFlagsAttrKey] =
+                xattr.at(kOpenFlagsAttrKey);
+        }
         return curveFileInstance;
     }
 
@@ -138,27 +183,50 @@ int CurveRequestExecutor::Extend(NebdFileInstance* fd, int64_t newsize) {
 
 int CurveRequestExecutor::GetInfo(
     NebdFileInstance* fd, NebdFileInfo* fileInfo) {
-    std::string fileName = GetFileNameFromNebdFileInstance(fd);
-    if (fileName.empty()) {
+    int curveFd = GetCurveFdFromNebdFileInstance(fd);
+    if (curveFd < 0) {
+        LOG(ERROR) << "Parse curve fd failed";
         return -1;
     }
 
-    int64_t size = client_->StatFile(fileName);
-    if (size < 0) {
+    FileStatInfo statInfo;
+    int64_t rc = client_->StatFile(curveFd, &statInfo);
+    if (rc < 0) {
         return -1;
     }
 
-    fileInfo->size = size;
+    fileInfo->size = statInfo.length;
+    fileInfo->block_size = statInfo.blocksize;
     return 0;
 }
 
-int CurveRequestExecutor::Discard(
-    NebdFileInstance* fd, NebdServerAioContext* aioctx) {
+int CurveRequestExecutor::Discard(NebdFileInstance* fd,
+                                  NebdServerAioContext* aioctx) {
+    int curveFd = GetCurveFdFromNebdFileInstance(fd);
+    if (curveFd < 0) {
+        LOG(ERROR) << "Parse curve fd failed";
+        return -1;
+    }
 
-    aioctx->ret = 0;
-    aioctx->cb(aioctx);
+    CurveAioCombineContext* curveCombineCtx = new CurveAioCombineContext();
+    curveCombineCtx->nebdCtx = aioctx;
+    int ret = FromNebdCtxToCurveCtx(aioctx, &curveCombineCtx->curveCtx);
+    if (ret < 0) {
+        LOG(ERROR) << "Convert nebd aio context to curve aio context failed, "
+                      "curve fd: "
+                   << curveFd;
+        delete curveCombineCtx;
+        return -1;
+    }
 
-    return 0;
+    ret = client_->AioDiscard(curveFd, &curveCombineCtx->curveCtx);
+    if (ret == LIBCURVE_ERROR::OK) {
+        return 0;
+    }
+
+    LOG(ERROR) << "Curve client return failed, curve fd: " << curveFd;
+    delete curveCombineCtx;
+    return -1;
 }
 
 int CurveRequestExecutor::AioRead(
@@ -213,6 +281,7 @@ int CurveRequestExecutor::AioWrite(
 
 int CurveRequestExecutor::Flush(
     NebdFileInstance* fd, NebdServerAioContext* aioctx) {
+    (void)fd;
 
     aioctx->ret = 0;
     aioctx->cb(aioctx);
@@ -271,7 +340,9 @@ int CurveRequestExecutor::FromNebdOpToCurveOp(LIBAIO_OP op, LIBCURVE_OP *out) {
     case LIBAIO_OP::LIBAIO_OP_WRITE:
         *out = LIBCURVE_OP_WRITE;
         return 0;
-
+    case LIBAIO_OP::LIBAIO_OP_DISCARD:
+        *out = LIBCURVE_OP_DISCARD;
+        return 0;
     default:
         return -1;
     }

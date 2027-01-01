@@ -22,6 +22,7 @@
 
 #include <fiu-control.h>
 #include <gtest/gtest.h>
+#include <gmock/gmock.h>
 #include <brpc/channel.h>
 #include <json/json.h>
 #include <string>
@@ -32,6 +33,8 @@
 #include "src/common/timeutility.h"
 #include "src/common/string_util.h"
 
+#include "test/mds/mock/mock_etcdclient.h"
+
 using ::curve::common::Thread;
 
 DECLARE_string(mdsAddr);
@@ -39,6 +42,9 @@ DECLARE_string(etcdAddr);
 
 namespace curve {
 namespace mds {
+
+extern uint32_t g_block_size;
+
 class MDSTest : public ::testing::Test {
  protected:
     void SetUp() {
@@ -48,23 +54,21 @@ class MDSTest : public ::testing::Test {
         if (0 > etcdPid) {
             ASSERT_TRUE(false);
         } else if (0 == etcdPid) {
-            std::string runEtcd =
-                std::string("etcd --listen-client-urls") +
-                std::string(" 'http://localhost:10032'") +
-                std::string(" --advertise-client-urls") +
-                std::string(" 'http://localhost:10032'") +
-                std::string(" --listen-peer-urls 'http://localhost:10033'") +
-                std::string(" --name testMds");
             /**
              *  重要提示！！！！
              *  fork后，子进程尽量不要用LOG()打印，可能死锁！！！
              */
-            ASSERT_EQ(0, execl("/bin/sh", "sh", "-c", runEtcd.c_str(), NULL));
+            ASSERT_EQ(0, execlp("etcd", "etcd", "--listen-client-urls",
+                                "http://localhost:10032",
+                                "--advertise-client-urls",
+                                "http://localhost:10032", "--listen-peer-urls",
+                                "http://localhost:10033", "--name", "testMds",
+                                nullptr));
             exit(0);
         }
         // 一定时间内尝试init直到etcd完全起来
         auto client = std::make_shared<EtcdClientImp>();
-        EtcdConf conf = { kEtcdAddr, strlen(kEtcdAddr), 1000 };
+        EtcdConf conf = {kEtcdAddr, static_cast<int>(strlen(kEtcdAddr)), 1000};
         uint64_t now = ::curve::common::TimeUtility::GetTimeofDaySec();
         bool initSuccess = false;
         while (::curve::common::TimeUtility::GetTimeofDaySec() - now <= 5) {
@@ -176,12 +180,12 @@ TEST_F(MDSTest, common) {
     request1.set_token("123");
     request1.set_ip("127.0.0.1");
     request1.set_port(8888);
-    heartbeat::DiskState* diskState = new heartbeat::DiskState();
+    heartbeat::DiskState *diskState = new heartbeat::DiskState();
     diskState->set_errtype(0);
     diskState->set_errmsg("");
     request1.set_allocated_diskstate(diskState);
-    request1.set_diskcapacity(2 * 1024 * 1024 * 1024);
-    request1.set_diskused(1 * 1024 * 1024 * 1024);
+    request1.set_diskcapacity(2ull * 1024 * 1024 * 1024);
+    request1.set_diskused(1ull * 1024 * 1024 * 1024);
     request1.set_leadercount(10);
     request1.set_copysetcount(10);
 
@@ -215,6 +219,82 @@ TEST_F(MDSTest, common) {
     mdsThread.join();
     uint64_t stopTime = curve::common::TimeUtility::GetTimeofDayMs();
     ASSERT_LE(stopTime - startTime, 100);
+}
+
+TEST(TestParsePoolsetRules, Test) {
+    std::map<std::string, std::string> rules;
+
+    {
+        ASSERT_TRUE(ParsePoolsetRules("", &rules));
+        ASSERT_TRUE(rules.empty());
+    }
+
+    {
+        ASSERT_TRUE(ParsePoolsetRules("/:hello", &rules));
+        ASSERT_EQ(1, rules.size());
+        ASSERT_EQ("hello", rules["/"]);
+    }
+
+    {
+        ASSERT_TRUE(ParsePoolsetRules("/system/:system;/data/:data", &rules));
+        ASSERT_EQ(2, rules.size());
+        ASSERT_EQ("system", rules["/system/"]);
+        ASSERT_EQ("data", rules["/data/"]);
+    }
+
+    {
+        // key must starts and ends with '/'
+        ASSERT_FALSE(ParsePoolsetRules("/system:system;/data/:data", &rules));
+    }
+
+    {
+        // subdir rules
+        ASSERT_TRUE(ParsePoolsetRules(
+                "/system/:system;/data/:data;/system/sub/:system-sub", &rules));
+        ASSERT_EQ(3, rules.size());
+        ASSERT_EQ("system", rules["/system/"]);
+        ASSERT_EQ("data", rules["/data/"]);
+        ASSERT_EQ("system-sub", rules["/system/sub/"]);
+    }
+}
+
+TEST_F(MDSTest, TestBlockSize) {
+    using ::testing::_;
+    using ::testing::Return;
+    using ::testing::Invoke;
+
+    auto client = std::make_shared<MockEtcdClient>();
+
+    // etcd doesn't has block size on startup
+    {
+        EXPECT_CALL(*client, Get(_, _))
+            .WillOnce(Return(EtcdErrCode::EtcdKeyNotExist));
+        EXPECT_CALL(*client, Put(_, _))
+            .WillOnce(Return(EtcdErrCode::EtcdOK));
+        ASSERT_TRUE(CheckOrInsertBlockSize(client.get()));
+    }
+
+    // etcd has block size but different with `g_block_size`
+    {
+        g_block_size = 4096;
+        EXPECT_CALL(*client, Get(_, _))
+            .WillOnce(Invoke([](const std::string&, std::string* value) {
+                *value = std::to_string(g_block_size / 2);
+                return EtcdErrCode::EtcdOK;
+            }));
+        ASSERT_FALSE(CheckOrInsertBlockSize(client.get()));
+    }
+
+    // etcd has block size
+    {
+        g_block_size = 4096;
+        EXPECT_CALL(*client, Get(_, _))
+            .WillOnce(Invoke([](const std::string&, std::string* value) {
+                *value = std::to_string(g_block_size);
+                return EtcdErrCode::EtcdOK;
+            }));
+        ASSERT_TRUE(CheckOrInsertBlockSize(client.get()));
+    }
 }
 
 }  // namespace mds

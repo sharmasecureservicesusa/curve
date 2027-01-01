@@ -30,9 +30,12 @@
 #include <utility>
 #include "src/client/client_config.h"
 #include "src/client/client_metric.h"
+#include "src/common/curve_define.h"
 
 namespace curve {
 namespace client {
+
+using ::curve::common::kDefaultBlockSize;
 
 common::ReadWriteThrottleParams ServiceHelper::ProtoFileThrottleParamsToLocal(
     const mds::FileThrottleParams& params) {
@@ -77,7 +80,7 @@ void ServiceHelper::ParseProtoThrottleParams(
 }
 
 void ServiceHelper::ProtoFileInfo2Local(const curve::mds::FileInfo& finfo,
-                                        FInfo_t* fi) {
+                                        FInfo_t* fi, FileEpoch_t* fEpoch) {
     if (finfo.has_owner()) {
         fi->owner = finfo.owner();
     }
@@ -120,10 +123,26 @@ void ServiceHelper::ProtoFileInfo2Local(const curve::mds::FileInfo& finfo,
     if (finfo.has_stripecount()) {
         fi->stripeCount = finfo.stripecount();
     }
+    if (finfo.has_blocksize()) {
+        fi->blocksize = finfo.blocksize();
+    } else {
+        // for backward compatibility
+        fi->blocksize = kDefaultBlockSize;
+    }
 
     if (finfo.has_throttleparams()) {
         fi->throttleParams =
             ProtoFileThrottleParamsToLocal(finfo.throttleparams());
+    }
+    if (finfo.has_poolset()) {
+        fi->poolset = finfo.poolset();
+    }
+
+    fEpoch->fileId = finfo.id();
+    if (finfo.has_epoch()) {
+        fEpoch->epoch = finfo.epoch();
+    } else {
+        fEpoch->epoch = 0;
     }
 }
 
@@ -157,7 +176,7 @@ class GetLeaderProxy : public std::enable_shared_from_this<GetLeaderProxy> {
      * @param[out] leaderAddr leader的ip地址
      * @return 0 成功 / -1 失败
      */
-    int Wait(ChunkServerID* leaderId, ChunkServerAddr* leaderAddr) {
+    int Wait(ChunkServerID* leaderId, PeerAddr* leaderAddr) {
         {
             std::unique_lock<bthread::Mutex> ulk(finishMtx_);
             while (!finish_) {
@@ -238,7 +257,7 @@ class GetLeaderProxy : public std::enable_shared_from_this<GetLeaderProxy> {
             }
         }
 
-        for (int i = 0; i < channels_.size(); ++i) {
+        for (size_t i = 0; i < channels_.size(); ++i) {
             curve::chunkserver::CliService2_Stub stub(channels_[i].get());
             curve::chunkserver::GetLeaderRequest2 request;
             request.set_logicpoolid(logicPoolId);
@@ -357,7 +376,7 @@ void GetLeaderClosure::Run() {
 }
 
 int ServiceHelper::GetLeader(const GetLeaderInfo& getLeaderInfo,
-                             ChunkServerAddr* leaderAddr,
+                             PeerAddr* leaderAddr,
                              ChunkServerID* leaderId,
                              FileMetric* fileMetric) {
     const auto& peerInfo = getLeaderInfo.copysetPeerInfo;

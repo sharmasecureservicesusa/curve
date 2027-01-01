@@ -31,9 +31,12 @@ DECLARE_string(mdsDummyPort);
 DECLARE_string(etcdAddr);
 DECLARE_uint64(rpcTimeout);
 DECLARE_uint64(rpcRetryTimes);
+DECLARE_uint64(rpcConcurrentNum);
 DECLARE_string(snapshotCloneAddr);
 DECLARE_string(snapshotCloneDummyPort);
 DECLARE_uint64(chunkSize);
+DECLARE_string(userName);
+DECLARE_string(password);
 
 namespace curve {
 namespace tool {
@@ -53,16 +56,20 @@ const char kClientStatusCmd[] = "client-status";
 const char kClientListCmd[] = "client-list";
 const char kSnapshotCloneStatusCmd[] = "snapshot-clone-status";
 const char kClusterStatusCmd[] = "cluster-status";
+const char kScanStatusCmd[] = "scan-status";
+const char kFormatStatusCmd[] = "format-status";
 
-// NamesPaceTool相关命令
+// NameSpaceTool相关命令
 const char kGetCmd[] = "get";
 const char kListCmd[] = "list";
 const char kSegInfoCmd[] = "seginfo";
 const char kDeleteCmd[] = "delete";
 const char kCreateCmd[] = "create";
+const char kExtendCmd[] = "extend";
 const char kCleanRecycleCmd[] = "clean-recycle";
 const char kChunkLocatitonCmd[] = "chunk-location";
 const char kUpdateThrottle[] = "update-throttle";
+const char kListPoolsets[] = "list-poolsets";
 
 // CopysetCheck相关命令
 const char kCheckCopysetCmd[] = "check-copyset";
@@ -85,8 +92,9 @@ const char kResetPeerCmd[] = "reset-peer";
 const char kDoSnapshot[] = "do-snapshot";
 const char kDoSnapshotAll[] = "do-snapshot-all";
 
-// 调度模块命令
+// Commands for schedule
 const char kRapidLeaderSchedule[] = "rapid-leader-schedule";
+const char kSetScanState[] = "set-scan-state";
 
 // curve文件meta相关的命令
 const char kChunkMeta[] = "chunk-meta";

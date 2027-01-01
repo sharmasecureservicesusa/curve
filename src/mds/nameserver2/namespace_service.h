@@ -96,6 +96,12 @@ class NameSpaceService: public CurveFSService {
                        ::curve::mds::GetOrAllocateSegmentResponse* response,
                        ::google::protobuf::Closure* done) override;
 
+    void DeAllocateSegment(
+        ::google::protobuf::RpcController* controller,
+        const ::curve::mds::DeAllocateSegmentRequest* request,
+        ::curve::mds::DeAllocateSegmentResponse* response,
+        ::google::protobuf::Closure* done) override;
+
     void RenameFile(::google::protobuf::RpcController* controller,
                        const ::curve::mds::RenameFileRequest* request,
                        ::curve::mds::RenameFileResponse* response,
@@ -114,6 +120,11 @@ class NameSpaceService: public CurveFSService {
     void ListDir(::google::protobuf::RpcController* controller,
                        const ::curve::mds::ListDirRequest* request,
                        ::curve::mds::ListDirResponse* response,
+                       ::google::protobuf::Closure* done) override;
+
+    void IncreaseFileEpoch(::google::protobuf::RpcController* controller,
+                       const ::curve::mds::IncreaseFileEpochRequest* request,
+                       ::curve::mds::IncreaseFileEpochResponse* response,
                        ::google::protobuf::Closure* done) override;
 
     void CreateSnapShot(::google::protobuf::RpcController* controller,

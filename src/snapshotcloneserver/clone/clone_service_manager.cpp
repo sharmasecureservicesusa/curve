@@ -31,11 +31,13 @@
 #include "src/snapshotcloneserver/common/snapshotclone_metric.h"
 #include "src/common/snapshotclone/snapshotclone_define.h"
 #include "src/common/string_util.h"
+#include "include/curve_compiler_specific.h"
 
 namespace curve {
 namespace snapshotcloneserver {
 
 int CloneServiceManager::Init(const SnapshotCloneServerOptions &option) {
+    dlockOpts_ = std::make_shared<DLockOpts>(option.dlockOpts);
     std::shared_ptr<ThreadPool> stage1Pool =
         std::make_shared<ThreadPool>(option.stage1PoolThreadNum);
     std::shared_ptr<ThreadPool> stage2Pool =
@@ -61,6 +63,7 @@ void CloneServiceManager::Stop() {
 int CloneServiceManager::CloneFile(const UUID &source,
     const std::string &user,
     const std::string &destination,
+    const std::string &poolset,
     bool lazyFlag,
     std::shared_ptr<CloneClosure> closure,
     TaskIdType *taskId) {
@@ -73,7 +76,7 @@ int CloneServiceManager::CloneFile(const UUID &source,
     CloneInfo cloneInfo;
     int ret = cloneCore_->CloneOrRecoverPre(
         source, user, destination, lazyFlag,
-        CloneTaskType::kClone, &cloneInfo);
+        CloneTaskType::kClone, poolset, &cloneInfo);
     if (ret < 0) {
         if (kErrCodeTaskExist == ret) {
             // 任务已存在的情况下返回成功，使接口幂等
@@ -87,7 +90,8 @@ int CloneServiceManager::CloneFile(const UUID &source,
                    << ", source = " << source
                    << ", user = " << user
                    << ", destination = " << destination
-                   << ", lazyFlag = " << lazyFlag;
+                   << ", lazyFlag = " << lazyFlag
+                   << ", poolset = " << poolset;
         closure->SetErrCode(ret);
         return ret;
     }
@@ -117,7 +121,7 @@ int CloneServiceManager::RecoverFile(const UUID &source,
     CloneInfo cloneInfo;
     int ret = cloneCore_->CloneOrRecoverPre(
         source, user, destination, lazyFlag,
-        CloneTaskType::kRecover, &cloneInfo);
+        CloneTaskType::kRecover, "", &cloneInfo);
     if (ret < 0) {
         if (kErrCodeTaskExist == ret) {
             // 任务已存在的情况下返回成功，使接口幂等
@@ -229,8 +233,25 @@ int CloneServiceManager::Flatten(
         return ret;
     }
 
+    // init dlock
+    std::string lockPrefix = std::to_string(cloneInfo.GetDestId());
+    if (nullptr == dlock_ || lockPrefix != dlock_->GetPrefix()) {
+        dlockOpts_->pfx = lockPrefix;
+        dlock_ = std::make_shared<DLock>(*dlockOpts_);
+        if (0 == dlock_->Init()) {
+            LOG(ERROR) << "Init DLock error"
+                    << ", pfx = " << dlockOpts_->pfx
+                    << ", retryTimes = " << dlockOpts_->retryTimes
+                    << ", timeout = " << dlockOpts_->ctx_timeoutMS
+                    << ", ttl = " << dlockOpts_->ttlSec;
+            return kErrCodeInternalError;
+        }
+    }
+
     auto cloneInfoMetric = std::make_shared<CloneInfoMetric>(taskId);
     auto closure = std::make_shared<CloneClosure>();
+    closure->SetDLock(dlock_);
+
     std::shared_ptr<CloneTaskInfo> taskInfo =
         std::make_shared<CloneTaskInfo>(
             cloneInfo, cloneInfoMetric, closure);
@@ -649,6 +670,7 @@ int CloneServiceManager::RecoverCloneTask() {
                     cloneInfo.SetStatus(CloneStatus::recovering);
                 }
             }
+            FALLTHROUGH_INTENDED;
             case CloneStatus::cloning:
             case CloneStatus::recovering: {
                 // 建立快照或镜像的引用关系
@@ -788,4 +810,3 @@ void CloneServiceManagerBackendImpl::Stop() {
 
 }  // namespace snapshotcloneserver
 }  // namespace curve
-

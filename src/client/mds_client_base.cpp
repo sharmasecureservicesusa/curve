@@ -21,16 +21,27 @@
  */
 
 #include "src/client/mds_client_base.h"
+
+#include "src/common/authenticator.h"
+#include "src/common/curve_define.h"
 #include "src/common/curve_version.h"
 
 namespace curve {
 namespace client {
 
+using curve::common::Authenticator;
+using curve::mds::topology::TopologyService_Stub;
+
 const char* kRootUserName = "root";
 
-int MDSClientBase::Init(const MetaServerOption& metaServerOpt) {
-    metaServerOpt_ = metaServerOpt;
-    return 0;
+template <typename T>
+void FillClienIpPortIfRegistered(T* request) {
+    auto& clientinfo = ClientDummyServerInfo::GetInstance();
+
+    if (clientinfo.GetRegister()) {
+        request->set_clientip(clientinfo.GetIP());
+        request->set_clientport(clientinfo.GetPort());
+    }
 }
 
 void MDSClientBase::OpenFile(const std::string& filename,
@@ -51,34 +62,37 @@ void MDSClientBase::OpenFile(const std::string& filename,
     stub.OpenFile(cntl, &request, response, nullptr);
 }
 
-void MDSClientBase::CreateFile(const std::string& filename,
-                               const UserInfo_t& userinfo,
-                               size_t size,
-                               bool normalFile,
-                               uint64_t stripeUnit,
-                               uint64_t stripeCount,
+void MDSClientBase::CreateFile(const CreateFileContext& context,
                                CreateFileResponse* response,
                                brpc::Controller* cntl,
                                brpc::Channel* channel) {
     CreateFileRequest request;
-    request.set_filename(filename);
-    if (normalFile) {
+    request.set_filename(context.name);
+    if (context.pagefile) {
         request.set_filetype(curve::mds::FileType::INODE_PAGEFILE);
-        request.set_filelength(size);
+        request.set_filelength(context.length);
+        request.set_stripeunit(context.stripeUnit);
+        request.set_stripecount(context.stripeCount);
+        request.set_poolset(context.poolset);
     } else {
         request.set_filetype(curve::mds::FileType::INODE_DIRECTORY);
     }
 
-    request.set_stripeunit(stripeUnit);
-    request.set_stripecount(stripeCount);
-    FillUserInfo(&request, userinfo);
+    FillUserInfo(&request, context.user);
 
-    LOG(INFO) << "CreateFile: filename = " << filename
-                << ", owner = " << userinfo.owner
-                << ", is nomalfile: " << normalFile
-                << ", log id = " << cntl->log_id()
-                << ", stripeUnit = " << stripeUnit
-                << ", stripeCount = " << stripeCount;
+    if (context.pagefile) {
+        LOG(INFO) << "CreateFile, filename = `" << context.name << "`"
+                  << ", owner = " << context.user.owner
+                  << ", stripe unit = " << context.stripeUnit
+                  << ", stripe count = " << context.stripeCount
+                  << ", poolset = `" << context.poolset << "`"
+                  << ", length = " << context.length / common::kGB << "GiB"
+                  << ", log id = " << cntl->log_id();
+    } else {
+        LOG(INFO) << "CreateDirectory, dirname = `" << context.name << "`"
+                  << ", owner = " << context.user.owner
+                  << ", log id = " << cntl->log_id();
+    }
 
     curve::mds::CurveFSService_Stub stub(channel);
     stub.CreateFile(cntl, &request, response, NULL);
@@ -94,6 +108,7 @@ void MDSClientBase::CloseFile(const std::string& filename,
     request.set_filename(filename);
     request.set_sessionid(sessionid);
     FillUserInfo(&request, userinfo);
+    FillClienIpPortIfRegistered(&request);
 
     LOG(INFO) << "CloseFile: filename = " << filename
                 << ", owner = " << userinfo.owner
@@ -119,6 +134,23 @@ void MDSClientBase::GetFileInfo(const std::string& filename,
 
     curve::mds::CurveFSService_Stub stub(channel);
     stub.GetFileInfo(cntl, &request, response, nullptr);
+}
+
+void MDSClientBase::IncreaseEpoch(const std::string& filename,
+                                  const UserInfo_t& userinfo,
+                                  IncreaseFileEpochResponse* response,
+                                  brpc::Controller* cntl,
+                                  brpc::Channel* channel) {
+    IncreaseFileEpochRequest request;
+    request.set_filename(filename);
+    FillUserInfo(&request, userinfo);
+
+    LOG(INFO) << "IncreaseEpoch, filename: " << filename
+              << ", user: " << userinfo.owner
+              << ", log id = " << cntl->log_id();
+
+    curve::mds::CurveFSService_Stub stub(channel);
+    stub.IncreaseFileEpoch(cntl, &request, response, nullptr);
 }
 
 void MDSClientBase::CreateSnapShot(const std::string& filename,
@@ -223,16 +255,8 @@ void MDSClientBase::RefreshSession(const std::string& filename,
     request.set_filename(filename);
     request.set_sessionid(sessionid);
     request.set_clientversion(curve::common::CurveVersion());
-
-    static ClientDummyServerInfo& clientInfo =
-        ClientDummyServerInfo::GetInstance();
-
-    if (clientInfo.GetRegister()) {
-        request.set_clientip(clientInfo.GetIP());
-        request.set_clientport(clientInfo.GetPort());
-    }
-
     FillUserInfo(&request, userinfo);
+    FillClienIpPortIfRegistered(&request);
 
     LOG_EVERY_N(INFO, 10) << "RefreshSession: filename = " << filename
                           << ", owner = " << userinfo.owner
@@ -290,6 +314,15 @@ void MDSClientBase::GetClusterInfo(GetClusterInfoResponse* response,
     stub.GetClusterInfo(cntl, &request, response, nullptr);
 }
 
+void MDSClientBase::ListPoolset(ListPoolsetResponse* response,
+                                 brpc::Controller* cntl,
+                                 brpc::Channel* channel) {
+    ListPoolsetRequest request;
+
+    TopologyService_Stub stub(channel);
+    stub.ListPoolset(cntl, &request, response, nullptr);
+}
+
 void MDSClientBase::CreateCloneFile(const std::string& source,
                                     const std::string& destination,
                                     const UserInfo_t& userinfo,
@@ -298,6 +331,7 @@ void MDSClientBase::CreateCloneFile(const std::string& source,
                                     uint32_t chunksize,
                                     uint64_t stripeUnit,
                                     uint64_t stripeCount,
+                                    const std::string& poolset,
                                     CreateCloneFileResponse* response,
                                     brpc::Controller* cntl,
                                     brpc::Channel* channel) {
@@ -310,12 +344,10 @@ void MDSClientBase::CreateCloneFile(const std::string& source,
     request.set_clonesource(source);
     request.set_stripeunit(stripeUnit);
     request.set_stripecount(stripeCount);
+    request.set_poolset(poolset);
     FillUserInfo(&request, userinfo);
 
-    LOG(INFO) << "CreateCloneFile: source = " << source
-              << ", destination = " << destination
-              << ", owner = " << userinfo.owner << ", seqnum = " << sn
-              << ", size = " << size << ", chunksize = " << chunksize
+    LOG(INFO) << "CreateCloneFile: " << request.ShortDebugString()
               << ", log id = " << cntl->log_id();
 
     curve::mds::CurveFSService_Stub stub(channel);
@@ -350,6 +382,7 @@ void MDSClientBase::SetCloneFileStatus(const std::string& filename,
 void MDSClientBase::GetOrAllocateSegment(bool allocate,
                                          uint64_t offset,
                                          const FInfo_t* fi,
+                                         const FileEpoch_t *fEpoch,
                                          GetOrAllocateSegmentResponse* response,
                                          brpc::Controller* cntl,
                                          brpc::Channel* channel) {
@@ -357,21 +390,41 @@ void MDSClientBase::GetOrAllocateSegment(bool allocate,
 
     // convert the user offset to seg  offset
     uint64_t segmentsize = fi->segmentsize;
-    uint64_t chunksize = fi->chunksize;
     uint64_t seg_offset = (offset / segmentsize) * segmentsize;
     request.set_filename(fi->fullPathName);
     request.set_offset(seg_offset);
     request.set_allocateifnotexist(allocate);
+    if (allocate && fEpoch != nullptr && fEpoch->epoch != 0) {
+        request.set_epoch(fEpoch->epoch);
+    }
     FillUserInfo(&request, fi->userinfo);
 
-    LOG(INFO) << "GetOrAllocateSegment: allocate = " << allocate
-                << ", owner = " << fi->owner
-                << ", offset = " << offset
-                << ", segment offset = " << seg_offset
-                << ", log id = " << cntl->log_id();
+    LOG(INFO) << "GetOrAllocateSegment: filename = " << fi->fullPathName
+              << ", allocate = " << allocate << ", owner = " << fi->owner
+              << ", offset = " << offset << ", segment offset = " << seg_offset
+              << ", log id = " << cntl->log_id();
 
     curve::mds::CurveFSService_Stub stub(channel);
     stub.GetOrAllocateSegment(cntl, &request, response, NULL);
+}
+
+void MDSClientBase::DeAllocateSegment(const FInfo* fileInfo,
+                                      uint64_t segmentOffset,
+                                      DeAllocateSegmentResponse* response,
+                                      brpc::Controller* cntl,
+                                      brpc::Channel* channel) {
+    DeAllocateSegmentRequest request;
+    request.set_filename(fileInfo->fullPathName);
+    request.set_offset(segmentOffset);
+
+    FillUserInfo(&request, fileInfo->userinfo);
+
+    LOG(INFO) << "DeAllocateSegment: filename = " << fileInfo->fullPathName
+              << ", offset = " << segmentOffset
+              << ", logid = " << cntl->log_id();
+
+    curve::mds::CurveFSService_Stub stub(channel);
+    stub.DeAllocateSegment(cntl, &request, response, nullptr);
 }
 
 void MDSClientBase::RenameFile(const UserInfo_t& userinfo,

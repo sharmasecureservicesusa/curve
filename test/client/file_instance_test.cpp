@@ -29,17 +29,17 @@ namespace client {
 
 TEST(FileInstanceTest, CommonTest) {
     UserInfo userInfo{"test", "passwd"};
-    MDSClient mdsClient;
+    std::shared_ptr<MDSClient> mdsclient = std::make_shared<MDSClient>();
 
     // user info invlaid
     FileInstance fi;
-    ASSERT_FALSE(fi.Initialize(
-        "/test", &mdsClient, UserInfo{}, FileServiceOption{}));
+    ASSERT_FALSE(fi.Initialize("/test", mdsclient, UserInfo{}, OpenFlags{},
+                               FileServiceOption{}));
 
     // mdsclient is nullptr
     FileInstance fi2;
-    ASSERT_FALSE(fi2.Initialize(
-        "/test", nullptr, userInfo, FileServiceOption{}));
+    ASSERT_FALSE(fi2.Initialize("/test", nullptr, userInfo, OpenFlags{},
+                                FileServiceOption{}));
 
     // iomanager4file init failed
     FileInstance fi3;
@@ -47,16 +47,48 @@ TEST(FileInstanceTest, CommonTest) {
     opts.ioOpt.taskThreadOpt.isolationTaskQueueCapacity = 0;
     opts.ioOpt.taskThreadOpt.isolationTaskThreadPoolSize = 0;
 
-    ASSERT_FALSE(fi3.Initialize(
-        "/test", &mdsClient, userInfo, opts));
+    ASSERT_FALSE(
+        fi3.Initialize("/test", mdsclient, userInfo, OpenFlags{}, opts));
 
     // readonly
     FileInstance fi4;
-    ASSERT_TRUE(fi4.Initialize(
-        "/test", &mdsClient, userInfo, FileServiceOption{}, true));
+    ASSERT_TRUE(fi4.Initialize("/test", mdsclient, userInfo, OpenFlags{},
+                               FileServiceOption{}, true));
     ASSERT_EQ(-1, fi4.Write("", 0, 0));
 
     fi4.UnInitialize();
+}
+
+TEST(FileInstanceTest, OpenReadonlyAndDiscardTest) {
+    FileInstance instance;
+    FileServiceOption opt;
+    std::shared_ptr<MDSClient> mdsclient = std::make_shared<MDSClient>();
+    UserInfo userInfo{"hello", "world"};
+
+    ASSERT_TRUE(
+        instance.Initialize("/FileInstanceTest-OpenReadonlyAndDiscardTest",
+                            mdsclient, userInfo, OpenFlags{}, opt, true));
+
+    ASSERT_EQ(-1, instance.Discard(0, 0));
+
+    CurveAioContext aioctx;
+    aioctx.op = LIBCURVE_OP::LIBCURVE_OP_DISCARD;
+    aioctx.offset = 0;
+    aioctx.length = 0;
+    ASSERT_EQ(-1, instance.AioDiscard(&aioctx));
+}
+
+TEST(FileInstanceTest, IoAlignmentTest) {
+    ASSERT_TRUE(CheckAlign(4096, 4096, 4096));
+
+    ASSERT_FALSE(CheckAlign(512, 4096, 4096));
+    ASSERT_FALSE(CheckAlign(4096, 512, 4096));
+
+    ASSERT_TRUE(CheckAlign(4096, 4096, 512));
+    ASSERT_TRUE(CheckAlign(512, 4096, 512));
+    ASSERT_TRUE(CheckAlign(512, 512, 512));
+
+    ASSERT_FALSE(CheckAlign(511, 511, 512));
 }
 
 }  // namespace client

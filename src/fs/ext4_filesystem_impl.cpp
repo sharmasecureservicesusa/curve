@@ -25,7 +25,6 @@
 #include <sys/utsname.h>
 #include <linux/version.h>
 #include <dirent.h>
-#include <brpc/server.h>
 
 #include "src/common/string_util.h"
 #include "src/fs/ext4_filesystem_impl.h"
@@ -293,7 +292,9 @@ int Ext4FileSystemImpl::Read(int fd,
                 ++retryTimes;
                 continue;
             }
-            LOG(ERROR) << "pread failed: " << strerror(errno);
+            LOG(ERROR) << "pread failed, fd: " << fd
+                       << ", size: " << remainLength << ", offset: " << offset
+                       << ", error: " << strerror(errno);
             return -errno;
         }
         remainLength -= ret;
@@ -320,7 +321,9 @@ int Ext4FileSystemImpl::Write(int fd,
                 ++retryTimes;
                 continue;
             }
-            LOG(ERROR) << "pwrite failed: " << strerror(errno);
+            LOG(ERROR) << "pwrite failed, fd: " << fd
+                       << ", size: " << remainLength << ", offset: " << offset
+                       << ", error: " << strerror(errno);
             return -errno;
         }
         remainLength -= ret;
@@ -334,8 +337,14 @@ int Ext4FileSystemImpl::Write(int fd,
                               butil::IOBuf buf,
                               uint64_t offset,
                               int length) {
+    if (length != static_cast<int>(buf.size())) {
+        LOG(ERROR) << "IOBuf::pcut_into_file_descriptor failed, fd: " << fd
+                   << ", data size doesn't equal to length, data size: "
+                   << buf.size() << ", length: " << length;
+        return -EINVAL;
+    }
+
     int remainLength = length;
-    int relativeOffset = 0;
     int retryTimes = 0;
 
     while (remainLength > 0) {
@@ -345,8 +354,9 @@ int Ext4FileSystemImpl::Write(int fd,
                 ++retryTimes;
                 continue;
             }
-            LOG(ERROR) << "IOBuf::pcut_into_file_descriptor failed: "
-                       << strerror(errno);
+            LOG(ERROR) << "IOBuf::pcut_into_file_descriptor failed, fd: " << fd
+                       << ", size: " << remainLength << ", offset: " << offset
+                       << ", error: " << strerror(errno);
             return -errno;
         }
 
@@ -357,9 +367,21 @@ int Ext4FileSystemImpl::Write(int fd,
     return length;
 }
 
+int Ext4FileSystemImpl::Sync(int fd) {
+    int rc = posixWrapper_->fdatasync(fd);
+    if (rc < 0) {
+        LOG(ERROR) << "fdatasync failed: " << strerror(errno);
+        return -errno;
+    }
+    return 0;
+}
+
 int Ext4FileSystemImpl::Append(int fd,
                                const char *buf,
                                int length) {
+    (void)fd;
+    (void)buf;
+    (void)length;
     // TODO(yyk)
     return 0;
 }

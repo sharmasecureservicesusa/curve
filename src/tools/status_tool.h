@@ -32,6 +32,7 @@
 #include <string>
 #include <memory>
 #include <map>
+#include <unordered_map>
 #include "proto/topology.pb.h"
 #include "src/common/timeutility.h"
 #include "src/mds/common/mds_define.h"
@@ -46,18 +47,28 @@
 #include "src/tools/metric_client.h"
 #include "src/tools/metric_name.h"
 #include "src/tools/snapshot_clone_client.h"
-#include "src/chunkserver/uri_paser.h"
+#include "src/common/uri_parser.h"
 
+using curve::mds::topology::ChunkServerInfo;
 using curve::mds::topology::ChunkServerStatus;
 using curve::mds::topology::DiskState;
+using curve::mds::topology::LogicalPoolInfo;
 using curve::mds::topology::OnlineState;
 using curve::mds::topology::PhysicalPoolInfo;
-using curve::mds::topology::LogicalPoolInfo;
 using curve::mds::topology::PoolIdType;
-using curve::mds::topology::ChunkServerInfo;
 
 namespace curve {
 namespace tool {
+struct LogicalpoolSpaceInfo {
+    std::string poolName = "";
+    uint64_t totalChunkSize = 0;
+    uint64_t usedChunkSize = 0;
+    // 总体能容纳的文件大小
+    uint64_t totalCapacity = 0;
+    // 分配大小
+    uint64_t allocatedSize = 0;
+};
+
 struct SpaceInfo {
     uint64_t totalChunkSize = 0;
     uint64_t usedChunkSize = 0;
@@ -69,6 +80,7 @@ struct SpaceInfo {
     uint64_t recycleAllocSize = 0;
     // 系统中存在的文件大小
     uint64_t currentFileSize = 0;
+    std::unordered_map<uint32_t, LogicalpoolSpaceInfo> lpoolspaceinfo;
 };
 
 enum class ServiceName {
@@ -87,13 +99,11 @@ class StatusTool : public CurveTool {
                std::shared_ptr<CopysetCheckCore> copysetCheckCore,
                std::shared_ptr<VersionTool> versionTool,
                std::shared_ptr<MetricClient> metricClient,
-               std::shared_ptr<SnapshotCloneClient> snapshotClient) :
-                  mdsClient_(mdsClient), etcdClient_(etcdClient),
-                  copysetCheckCore_(copysetCheckCore),
-                  versionTool_(versionTool),
-                  metricClient_(metricClient),
-                  snapshotClient_(snapshotClient),
-                  mdsInited_(false), etcdInited_(false) {}
+               std::shared_ptr<SnapshotCloneClient> snapshotClient)
+        : mdsClient_(mdsClient), copysetCheckCore_(copysetCheckCore),
+          etcdClient_(etcdClient), metricClient_(metricClient),
+          snapshotClient_(snapshotClient), versionTool_(versionTool),
+          mdsInited_(false), etcdInited_(false), noSnapshotServer_(false) {}
     ~StatusTool() = default;
 
     /**
@@ -115,7 +125,7 @@ class StatusTool : public CurveTool {
      *  @param command：执行的命令
      *  @return true / false
      */
-    static bool SupportCommand(const std::string& command);
+    static bool SupportCommand(const std::string &command);
 
     /**
      *  @brief 判断集群是否健康
@@ -123,25 +133,27 @@ class StatusTool : public CurveTool {
     bool IsClusterHeatlhy();
 
  private:
-    int Init(const std::string& command);
+    int Init(const std::string &command);
     int SpaceCmd();
     int StatusCmd();
     int ChunkServerListCmd();
     int ServerListCmd();
     int LogicalPoolListCmd();
     int ChunkServerStatusCmd();
-    int GetPoolsInCluster(std::vector<PhysicalPoolInfo>* phyPools,
-                          std::vector<LogicalPoolInfo>* lgPools);
-    int GetSpaceInfo(SpaceInfo* spaceInfo);
+    int GetPoolsInCluster(std::vector<PhysicalPoolInfo> *phyPools,
+                          std::vector<LogicalPoolInfo> *lgPools);
+    int GetSpaceInfo(SpaceInfo *spaceInfo);
     int PrintClusterStatus();
     int PrintMdsStatus();
     int PrintEtcdStatus();
     int PrintChunkserverStatus(bool checkLeftSize = true);
     int PrintClientStatus();
     int ClientListCmd();
-    void PrintCsLeftSizeStatistics(const std::string& name,
-                        const std::map<PoolIdType,
-                        std::vector<uint64_t>>& poolLeftSize);
+    int ScanStatusCmd();
+    int FormatStatusCmd();
+    void PrintCsLeftSizeStatistics(
+        const std::string &name,
+        const std::map<PoolIdType, std::vector<uint64_t>> &poolLeftSize);
     int PrintSnapshotCloneStatus();
 
     /**
@@ -149,7 +161,7 @@ class StatusTool : public CurveTool {
      *  @param command：执行的命令
      *  @return 需要返回true，否则返回false
      */
-    bool CommandNeedEtcd(const std::string& command);
+    bool CommandNeedEtcd(const std::string &command);
 
 
     /**
@@ -157,22 +169,22 @@ class StatusTool : public CurveTool {
      *  @param command：执行的命令
      *  @return 需要返回true，否则返回false
      */
-    bool CommandNeedMds(const std::string& command);
+    bool CommandNeedMds(const std::string &command);
 
     /**
      *  @brief 判断命令是否需要snapshot clone server
      *  @param command：执行的命令
      *  @return 需要返回true，否则返回false
      */
-    bool CommandNeedSnapshotClone(const std::string& command);
+    bool CommandNeedSnapshotClone(const std::string &command);
 
     /**
      *  @brief 打印在线状态
      *  @param name : 在线状态对应的名字
      *  @param onlineStatus 在线状态的map
      */
-    void PrintOnlineStatus(const std::string& name,
-                           const std::map<std::string, bool>& onlineStatus);
+    void PrintOnlineStatus(const std::string &name,
+                           const std::map<std::string, bool> &onlineStatus);
 
     /**
      *  @brief 获取并打印mds version信息
@@ -183,7 +195,7 @@ class StatusTool : public CurveTool {
      *  @brief 检查服务是否健康
      *  @param name 服务名
      */
-    bool CheckServiceHealthy(const ServiceName& name);
+    bool CheckServiceHealthy(const ServiceName &name);
 
  private:
     // 向mds发送RPC的client
@@ -202,6 +214,8 @@ class StatusTool : public CurveTool {
     bool mdsInited_;
     // etcd是否初始化过
     bool etcdInited_;
+    // Is there a snapshot service or not
+    bool noSnapshotServer_;
 };
 }  // namespace tool
 }  // namespace curve

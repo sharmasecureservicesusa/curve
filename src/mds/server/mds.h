@@ -29,6 +29,7 @@
 #include <brpc/server.h>
 #include <string>
 #include <memory>
+#include <map>
 
 #include "src/mds/nameserver2/namespace_storage.h"
 #include "src/mds/nameserver2/namespace_service.h"
@@ -56,6 +57,7 @@
 #include "src/common/curve_version.h"
 #include "src/common/channel_pool.h"
 #include "src/mds/schedule/scheduleService/scheduleService.h"
+#include "src/common/concurrent/dlock.h"
 
 using ::curve::mds::topology::TopologyChunkAllocatorImpl;
 using ::curve::mds::topology::TopologyServiceImpl;
@@ -64,7 +66,9 @@ using ::curve::mds::topology::DefaultTokenGenerator;
 using ::curve::mds::topology::TopologyImpl;
 using ::curve::mds::topology::TopologyOption;
 using ::curve::mds::topology::TopologyStatImpl;
+using ::curve::mds::topology::ChunkFilePoolAllocHelp;
 using ::curve::mds::topology::TopologyMetricService;
+using ::curve::mds::topology::TopologyServiceManager;
 using ::curve::mds::copyset::CopysetManager;
 using ::curve::mds::copyset::CopysetOption;
 using ::curve::mds::heartbeat::HeartbeatServiceImpl;
@@ -79,6 +83,7 @@ using ::curve::mds::snapshotcloneclient::SnapshotCloneClientOption;
 using ::curve::election::LeaderElectionOptions;
 using ::curve::election::LeaderElection;
 using ::curve::common::Configuration;
+using ::curve::common::DLockOpts;
 
 namespace curve {
 namespace mds {
@@ -204,6 +209,8 @@ class MDS {
 
     void InitThrottleOption(ThrottleOption* option);
 
+    void InitDLockOption(std::shared_ptr<DLockOpts> dlockOpts);
+
  private:
     // mds configuration items
     std::shared_ptr<Configuration> conf_;
@@ -225,12 +232,21 @@ class MDS {
     std::shared_ptr<TopologyMetricService> topologyMetricService_;
     std::shared_ptr<TopologyServiceManager> topologyServiceManager_;
     std::shared_ptr<CleanManager> cleanManager_;
+    std::shared_ptr<CleanDiscardSegmentTask> cleanDiscardSegmentTask_;
     std::shared_ptr<Coordinator> coordinator_;
     std::shared_ptr<HeartbeatManager> heartbeatManager_;
-    char* etcdEndpoints_;
     FileLockManager* fileLockManager_;
     std::shared_ptr<SnapshotCloneClient> snapshotCloneClient_;
+    std::string etcdEndpoints_;
+    std::string etcdUsername_;
+    std::string etcdPassword_;
 };
+
+bool ParsePoolsetRules(const std::string& str,
+                       std::map<std::string, std::string>* rules);
+
+bool CheckOrInsertBlockSize(EtcdClientImp* etcdclient);
+bool CheckOrInsertChunkSize(EtcdClientImp* etcdclient);
 
 }  // namespace mds
 }  // namespace curve

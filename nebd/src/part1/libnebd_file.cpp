@@ -35,8 +35,8 @@ void Uninit4Nebd() {
     return;
 }
 
-int Open4Nebd(const char* filename) {
-    return nebd::client::nebdClient.Open(filename);
+int Open4Nebd(const char* filename, const NebdOpenFlags* openflags) {
+    return nebd::client::nebdClient.Open(filename, openflags);
 }
 
 int Close4Nebd(int fd) {
@@ -49,6 +49,10 @@ int Extend4Nebd(int fd, int64_t newsize) {
 
 int64_t GetFileSize4Nebd(int fd) {
     return nebd::client::nebdClient.GetFileSize(fd);
+}
+
+int64_t GetBlockSize4Nebd(int fd) {
+    return nebd::client::nebdClient.GetBlockSize(fd);
 }
 
 int Discard4Nebd(int fd, NebdClientAioContext* aioctx) {

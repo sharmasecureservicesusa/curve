@@ -63,10 +63,9 @@ int main(int argc, char ** argv) {
             "chunkserverOPMaxRetry=3\n"\
             "pre_allocate_context_num=1024\n"\
             "fileIOSplitMaxSizeKB=64\n"\
-            "chunkserverEnableAppliedIndexRead=1\n"\
             "logLevel=0";
 
-            int fd_ =  open(configpath.c_str(), O_CREAT | O_RDWR);
+            int fd_ =  open(configpath.c_str(), O_CREAT | O_RDWR, 0644);
             int len = write(fd_, config.c_str(), config.length());
             close(fd_);
 

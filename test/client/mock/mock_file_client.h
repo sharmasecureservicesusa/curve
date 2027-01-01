@@ -39,13 +39,15 @@ class MockFileClient : public FileClient {
 
     MOCK_METHOD1(Init, int(const std::string&));
     MOCK_METHOD0(UnInit, void());
-    MOCK_METHOD3(Open, int(const std::string&, const UserInfo&, std::string*));
+    MOCK_METHOD3(Open,
+                 int(const std::string&, const UserInfo&, const OpenFlags&));
     MOCK_METHOD3(Open4ReadOnly,
                  int(const std::string&, const UserInfo_t&, bool));
     MOCK_METHOD4(Read, int(int, char*, off_t, size_t));
     MOCK_METHOD4(Write, int(int, const char*, off_t, size_t));
     MOCK_METHOD3(AioRead, int(int, CurveAioContext*, UserDataType));
     MOCK_METHOD3(AioWrite, int(int, CurveAioContext*, UserDataType));
+    MOCK_METHOD2(StatFile, int(int fd, FileStatInfo *finfo));
     MOCK_METHOD3(StatFile, int(const std::string&,
                                const UserInfo_t&,
                                FileStatInfo*));
@@ -54,6 +56,7 @@ class MockFileClient : public FileClient {
     MOCK_METHOD4(ReOpen, int(const std::string&, const std::string&,
                              const UserInfo&, std::string*));
     MOCK_METHOD3(Extend, int(const std::string&, const UserInfo&, uint64_t));
+    MOCK_METHOD1(IncreaseEpoch, int(const std::string &));
 };
 
 }   // namespace client

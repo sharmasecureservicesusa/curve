@@ -25,6 +25,7 @@
 
 #include <stdint.h>
 #include <vector>
+#include <string>
 
 namespace curve {
 namespace common {
@@ -44,6 +45,9 @@ struct BitRange {
     uint32_t endIndex;
 };
 
+
+std::string BitRangeVecToString(const std::vector<BitRange> &ranges);
+
 class Bitmap {
  public:
     /**
@@ -58,8 +62,13 @@ class Bitmap {
      * @param bitmap: 外部提供的用于初始化的bitmap
      */
     explicit Bitmap(uint32_t bits, const char* bitmap);
-    virtual ~Bitmap();
-    Bitmap() = delete;
+
+    // Construct from a given bitmap, if transfer is false, allocate enough
+    // memory and copy the given bitmap, otherwise, just store the pointer
+    Bitmap(uint32_t bits, char* bitmap, bool transfer = false);
+
+    ~Bitmap();
+
     /**
      * 拷贝构造，使用深拷贝
      * @param bitmap：从该对象拷贝内容
@@ -71,6 +80,10 @@ class Bitmap {
      * @reutrn：返回拷贝后对象引用
      */
     Bitmap& operator = (const Bitmap& bitmap);
+
+    Bitmap(Bitmap&& other) noexcept;
+    Bitmap& operator=(Bitmap&& other) noexcept;
+
     /**
      * 比较两个bitmap是否相同
      * @param bitmap：待比较的bitmap

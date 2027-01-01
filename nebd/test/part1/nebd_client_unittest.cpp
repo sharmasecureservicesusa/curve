@@ -259,7 +259,7 @@ TEST_F(NebdFileClientTest, NoNebdServerTest) {
 
     {
         auto start = std::chrono::system_clock::now();
-        ASSERT_EQ(-1, Open4Nebd(kFileName));
+        ASSERT_EQ(-1, Open4Nebd(kFileName, nullptr));
         auto end = std::chrono::system_clock::now();
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
             end - start).count();
@@ -269,6 +269,7 @@ TEST_F(NebdFileClientTest, NoNebdServerTest) {
     }
     ASSERT_EQ(-1, Extend4Nebd(1, kFileSize));
     ASSERT_EQ(-1, GetFileSize4Nebd(1));
+    ASSERT_EQ(-1, GetBlockSize4Nebd(1));
     ASSERT_EQ(-1, GetInfo4Nebd(1));
     ASSERT_EQ(-1, InvalidCache4Nebd(1));
     ASSERT_EQ(-1, Close4Nebd(1));
@@ -282,16 +283,17 @@ TEST_F(NebdFileClientTest, CommonTest) {
 
     ASSERT_EQ(0, Init4Nebd(kNebdClientConf));
 
-    int fd = Open4Nebd(kFileName);
+    int fd = Open4Nebd(kFileName, nullptr);
     ASSERT_GE(fd, 0);
 
-    int fd2 = Open4Nebd(kFileNameWithSlash);
+    int fd2 = Open4Nebd(kFileNameWithSlash, nullptr);
     ASSERT_GE(fd2, 0);
     ASSERT_EQ(0, Close4Nebd(fd2));
 
     ASSERT_EQ(0, Extend4Nebd(fd, kFileSize));
     ASSERT_EQ(kFileSize, GetFileSize4Nebd(fd));
     ASSERT_EQ(kFileSize, GetInfo4Nebd(fd));
+    ASSERT_EQ(kDefaultBlockSize, GetBlockSize4Nebd(fd));
     ASSERT_EQ(0, InvalidCache4Nebd(fd));
 
     char buffer[kBufSize];
@@ -375,16 +377,16 @@ TEST_F(NebdFileClientTest, ReOpenTest) {
 
     ASSERT_EQ(0, Init4Nebd(kNebdClientConf));
 
-    int fd = Open4Nebd(kFileName);
+    int fd = Open4Nebd(kFileName, nullptr);
     ASSERT_GT(fd, 0);
 
     // 文件已经被打开，并占用文件锁
     // 再次打开时，获取文件锁失败，直接返回
-    ASSERT_EQ(-1, Open4Nebd(kFileName));
+    ASSERT_EQ(-1, Open4Nebd(kFileName, nullptr));
 
     ASSERT_EQ(0, Close4Nebd(fd));
 
-    fd = Open4Nebd(kFileName);
+    fd = Open4Nebd(kFileName, nullptr);
     ASSERT_GT(fd, 0);
     ASSERT_EQ(0, Close4Nebd(fd));
 
@@ -407,7 +409,7 @@ TEST_F(NebdFileClientTest, ResponseFailTest) {
             .WillOnce(DoAll(
                 SetArgPointee<2>(response),
                 Invoke(MockClientFunc<OpenFileRequest, OpenFileResponse>)));  // NOLINT
-        ASSERT_EQ(-1, Open4Nebd(kFileName));
+        ASSERT_EQ(-1, Open4Nebd(kFileName, nullptr));
     }
 
     {
@@ -441,6 +443,17 @@ TEST_F(NebdFileClientTest, ResponseFailTest) {
                 SetArgPointee<2>(response),
                 Invoke(MockClientFunc<GetInfoRequest, GetInfoResponse>)));  // NOLINT
         ASSERT_EQ(-1, GetFileSize4Nebd(1));
+    }
+
+    {
+        GetInfoResponse response;
+        response.set_retcode(RetCode::kNoOK);
+        EXPECT_CALL(mockService, GetInfo(_, _, _, _))
+            .Times(1)
+            .WillOnce(DoAll(
+                SetArgPointee<2>(response),
+                Invoke(MockClientFunc<GetInfoRequest, GetInfoResponse>)));
+        ASSERT_EQ(-1, GetBlockSize4Nebd(1));
     }
 
     {

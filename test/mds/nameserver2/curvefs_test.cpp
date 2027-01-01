@@ -26,7 +26,8 @@
 #include "src/mds/nameserver2/namespace_storage.h"
 #include "src/common/timeutility.h"
 #include "src/mds/common/mds_define.h"
-
+#include "src/mds/topology/topology_item.h"
+#include "src/common/namespace_define.h"
 
 #include "test/mds/nameserver2/mock/mock_namespace_storage.h"
 #include "test/mds/nameserver2/mock/mock_inode_id_generator.h"
@@ -45,12 +46,14 @@ using ::testing::ReturnArg;
 using ::testing::DoAll;
 using ::testing::SetArgPointee;
 using ::testing::SaveArg;
+using ::testing::Invoke;
 using curve::common::Authenticator;
 
 using curve::common::TimeUtility;
 using curve::mds::topology::MockTopology;
 using curve::mds::snapshotcloneclient::MockSnapshotCloneClient;
 using curve::mds::snapshotcloneclient::DestFileInfo;
+using curve::common::kDefaultPoolsetName;
 
 namespace curve {
 namespace mds {
@@ -89,9 +92,10 @@ class CurveFSTest: public ::testing::Test {
         fileInfo.set_filename(RECYCLEBINDIRNAME);
         fileInfo.set_filetype(FileType::INODE_DIRECTORY);
         fileInfo.set_owner(authOptions_.rootOwner);
+        fileInfo.set_poolset("default");
         EXPECT_CALL(*storage_, GetFile(_, _, _))
-            .Times(1)
-            .WillOnce(DoAll(SetArgPointee<2>(fileInfo),
+            .Times(AtLeast(1))
+            .WillRepeatedly(DoAll(SetArgPointee<2>(fileInfo),
                 Return(StoreStatus::OK)));
 
         curvefs_->Init(storage_, inodeIdGenerator_, mockChunkAllocator_,
@@ -105,6 +109,10 @@ class CurveFSTest: public ::testing::Test {
         kMiniFileLength = curvefs_->GetMinFileLength();
         kMaxFileLength = curvefs_->GetMaxFileLength();
         curvefs_->Run();
+
+        ON_CALL(*topology_, GetPoolsetNameInCluster(_))
+            .WillByDefault(
+                Return(std::vector<std::string>{kDefaultPoolsetName}));
     }
 
     void TearDown() override {
@@ -131,20 +139,35 @@ class CurveFSTest: public ::testing::Test {
 
 TEST_F(CurveFSTest, testCreateFile1) {
     // test parm error
-    ASSERT_EQ(curvefs_->CreateFile("/file1", "owner1", FileType::INODE_PAGEFILE,
+    std::map<PoolIdType, double> spacePools;
+    spacePools.insert(std::pair<PoolIdType, double>(1,
+            kMaxFileLength - kMiniFileLength));
+    EXPECT_CALL(*mockChunkAllocator_,
+        GetRemainingSpaceInLogicalPool(_, _, _))
+        .Times(AtLeast(1))
+        .WillRepeatedly(DoAll(SetArgPointee<1>(spacePools), Return()));
+    ASSERT_EQ(curvefs_->CreateFile("/file1", "",
+                    "owner1", FileType::INODE_PAGEFILE,
                     kMiniFileLength - 1, 0, 0),
                     StatusCode::kFileLengthNotSupported);
 
-    ASSERT_EQ(curvefs_->CreateFile("/file1", "owner1", FileType::INODE_PAGEFILE,
+    ASSERT_EQ(curvefs_->CreateFile("/file1", "",
+                    "owner1", FileType::INODE_PAGEFILE,
                     kMaxFileLength + 1, 0, 0),
                     StatusCode::kFileLengthNotSupported);
 
-    ASSERT_EQ(curvefs_->CreateFile("/flie1", "owner1", FileType::INODE_PAGEFILE,
+    ASSERT_EQ(curvefs_->CreateFile("/flie1", "",
+                                   "owner1", FileType::INODE_PAGEFILE,
                                    kMiniFileLength + 1, 0, 0),
               StatusCode::kFileLengthNotSupported);
 
-    ASSERT_EQ(curvefs_->CreateFile("/", "", FileType::INODE_DIRECTORY, 0, 0, 0),
-              StatusCode::kFileExists);
+    ASSERT_EQ(curvefs_->CreateFile("/flie1", "", "owner1",
+            FileType::INODE_PAGEFILE,
+            kMaxFileLength - kMiniFileLength + DefaultSegmentSize,
+            0, 0), StatusCode::kFileLengthNotSupported);
+
+    ASSERT_EQ(curvefs_->CreateFile("/", "", "", FileType::INODE_DIRECTORY,
+             0, 0, 0), StatusCode::kFileExists);
 
     {
         // test file exist
@@ -152,7 +175,7 @@ TEST_F(CurveFSTest, testCreateFile1) {
         .Times(AtLeast(1))
         .WillOnce(Return(StoreStatus::OK));
 
-        auto statusCode = curvefs_->CreateFile("/file1", "owner1",
+        auto statusCode = curvefs_->CreateFile("/file1", "", "owner1",
                     FileType::INODE_PAGEFILE, kMiniFileLength, 0, 0);
         ASSERT_EQ(statusCode, StatusCode::kFileExists);
     }
@@ -163,7 +186,7 @@ TEST_F(CurveFSTest, testCreateFile1) {
         .Times(AtLeast(1))
         .WillOnce(Return(StoreStatus::InternalError));
 
-        auto statusCode = curvefs_->CreateFile("/file1", "owner1",
+        auto statusCode = curvefs_->CreateFile("/file1", "", "owner1",
                     FileType::INODE_PAGEFILE, kMiniFileLength, 0, 0);
         ASSERT_EQ(statusCode, StatusCode::kStorageError);
     }
@@ -182,7 +205,7 @@ TEST_F(CurveFSTest, testCreateFile1) {
         .Times(1)
         .WillOnce(Return(true));
 
-        auto statusCode = curvefs_->CreateFile("/file1", "owner1",
+        auto statusCode = curvefs_->CreateFile("/file1", "", "owner1",
                     FileType::INODE_PAGEFILE, kMiniFileLength, 0, 0);
         ASSERT_EQ(statusCode, StatusCode::kStorageError);
     }
@@ -202,7 +225,7 @@ TEST_F(CurveFSTest, testCreateFile1) {
         .WillOnce(Return(true));
 
 
-        auto statusCode = curvefs_->CreateFile("/file1", "owner1",
+        auto statusCode = curvefs_->CreateFile("/file1", "", "owner1",
             FileType::INODE_PAGEFILE, kMiniFileLength, 0, 0);
         ASSERT_EQ(statusCode, StatusCode::kOK);
     }
@@ -217,15 +240,69 @@ TEST_F(CurveFSTest, testCreateFile1) {
         .Times(1)
         .WillOnce(Return(false));
 
-        auto statusCode = curvefs_->CreateFile("/file1", "owner1",
+        auto statusCode = curvefs_->CreateFile("/file1", "", "owner1",
                 FileType::INODE_PAGEFILE, kMiniFileLength, 0, 0);
         ASSERT_EQ(statusCode, StatusCode::kStorageError);
+    }
+
+    // test only directory doesn't have throttle parameters
+    {
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .Times(AtLeast(1))
+            .WillOnce(Return(StoreStatus::KeyNotExist));
+
+        FileInfo fileInfo;
+        EXPECT_CALL(*storage_, PutFile(_))
+            .WillOnce(DoAll(
+                SaveArg<0>(&fileInfo),
+                Return(StoreStatus::OK)));
+
+        EXPECT_CALL(*inodeIdGenerator_, GenInodeID(_))
+            .Times(1)
+            .WillOnce(Return(true));
+
+        auto statusCode = curvefs_->CreateFile(
+            "/dir1", kDefaultPoolsetName, "owner1",
+            FileType::INODE_DIRECTORY, 0, 0, 0);
+        ASSERT_EQ(statusCode, StatusCode::kOK);
+        ASSERT_FALSE(fileInfo.has_throttleparams());
+    }
+
+    // test pagefile has throttle parameters
+    {
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .Times(AtLeast(1))
+            .WillOnce(Return(StoreStatus::KeyNotExist));
+
+        FileInfo fileInfo;
+        EXPECT_CALL(*storage_, PutFile(_))
+            .WillOnce(DoAll(
+                SaveArg<0>(&fileInfo),
+                Return(StoreStatus::OK)));
+
+        EXPECT_CALL(*inodeIdGenerator_, GenInodeID(_))
+            .Times(1)
+            .WillOnce(Return(true));
+
+        auto statusCode =
+            curvefs_->CreateFile("/file1", kDefaultPoolsetName,
+                                "owner1", FileType::INODE_PAGEFILE,
+                                kMiniFileLength, 0, 0);
+        ASSERT_EQ(statusCode, StatusCode::kOK);
+        ASSERT_TRUE(fileInfo.has_throttleparams());
     }
 }
 
 TEST_F(CurveFSTest, testCreateStripeFile) {
     {
         // test create ok
+        std::map<PoolIdType, double> spacePools;
+        spacePools.insert(std::pair<PoolIdType, double>(1, kMaxFileLength));
+        spacePools.insert(std::pair<PoolIdType, double>(2, kMaxFileLength));
+        EXPECT_CALL(*mockChunkAllocator_,
+            GetRemainingSpaceInLogicalPool(_, _, _))
+         .Times(AtLeast(1))
+         .WillRepeatedly(DoAll(SetArgPointee<1>(spacePools), Return()));
         EXPECT_CALL(*storage_, GetFile(_, _, _))
         .Times(AtLeast(1))
         .WillOnce(Return(StoreStatus::KeyNotExist));
@@ -238,33 +315,142 @@ TEST_F(CurveFSTest, testCreateStripeFile) {
         .Times(1)
         .WillOnce(Return(true));
 
-        ASSERT_EQ(curvefs_->CreateFile("/file1", "owner1",
+        ASSERT_EQ(curvefs_->CreateFile("/file1", "", "owner1",
                   FileType::INODE_PAGEFILE, kMiniFileLength,
                   1 * 1024 * 1024, 4), StatusCode::kOK);
     }
 
     {
         // test stripeStripe and stripeCount is not all zero
-        ASSERT_EQ(curvefs_->CreateFile("/file1", "owner1",
+        ASSERT_EQ(curvefs_->CreateFile("/file1", "", "owner1",
                    FileType::INODE_PAGEFILE, kMiniFileLength, 0, 1),
                     StatusCode::kParaError);
-        ASSERT_EQ(curvefs_->CreateFile("/file1", "owner1",
-                    FileType::INODE_PAGEFILE, kMiniFileLength, 1024*1024ul, 0),
-                                   StatusCode::kParaError);
+        ASSERT_EQ(curvefs_->CreateFile("/file1", "", "owner1",
+                    FileType::INODE_PAGEFILE, kMiniFileLength, 1024*1024ul,
+                    0), StatusCode::kParaError);
     }
 
     {
         // test stripeUnit more then chunksize
-        ASSERT_EQ(curvefs_->CreateFile("/file1", "owner1",
-        FileType::INODE_PAGEFILE, kMiniFileLength, 16*1024*1024ul + 1, 0),
-                    StatusCode::kParaError);
+        ASSERT_EQ(curvefs_->CreateFile("/file1", "", "owner1",
+        FileType::INODE_PAGEFILE, kMiniFileLength, 16*1024*1024ul + 1,
+        0), StatusCode::kParaError);
     }
 
     {
         // test stripeUnit is not divisible by chunksize
-        ASSERT_EQ(curvefs_->CreateFile("/file1", "owner1",
+        ASSERT_EQ(curvefs_->CreateFile("/file1", "", "owner1",
             FileType::INODE_PAGEFILE,  kMiniFileLength,
             4*1024*1024ul + 1, 0), StatusCode::kParaError);
+    }
+}
+
+TEST_F(CurveFSTest, testCreateFileWithPoolset) {
+    const std::map<PoolIdType, double> spacePools{
+            {1, kMaxFileLength},
+            {2, kMaxFileLength},
+    };
+
+    EXPECT_CALL(*mockChunkAllocator_, GetRemainingSpaceInLogicalPool(_, _, _))
+            .Times(AtLeast(1))
+            .WillRepeatedly(DoAll(SetArgPointee<1>(spacePools), Return()));
+
+    EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .Times(AtLeast(1))
+            .WillRepeatedly(Return(StoreStatus::KeyNotExist));
+
+    EXPECT_CALL(*inodeIdGenerator_, GenInodeID(_))
+            .WillRepeatedly(Invoke([](uint64_t* id) {
+                static std::atomic<uint64_t> counter{0};
+                *id = counter++;
+                return true;
+            }));
+
+    // create file without poolset, assign to default poolset
+    {
+        FileInfo info;
+        EXPECT_CALL(*storage_, PutFile(_))
+            .WillOnce(DoAll(SaveArg<0>(&info), Return(StoreStatus::OK)));
+
+        ASSERT_EQ(StatusCode::kOK,
+                  curvefs_->CreateFile("/file1", "", "owner",
+                                       FileType::INODE_PAGEFILE,
+                                       kMiniFileLength, 0, 0));
+        ASSERT_EQ(kDefaultPoolsetName, info.poolset());
+    }
+
+    // create file with poolset but not same with anyone
+    {
+        EXPECT_CALL(*topology_, GetPoolsetNameInCluster(_))
+                .WillOnce(Return(
+                        std::vector<std::string>{kDefaultPoolsetName, "SSD"}));
+
+        ASSERT_EQ(StatusCode::kPoolsetNotExist,
+                  curvefs_->CreateFile("/file1", "HDD", "owner",
+                                       FileType::INODE_PAGEFILE,
+                                       kMiniFileLength, 0, 0));
+    }
+
+    // create file with poolset and poolset exists
+    {
+        EXPECT_CALL(*storage_, PutFile(_))
+                .WillOnce(Return(StoreStatus::OK));
+        EXPECT_CALL(*topology_, GetPoolsetNameInCluster(_));
+
+        ASSERT_EQ(StatusCode::kOK,
+                  curvefs_->CreateFile("/file1", kDefaultPoolsetName, "owner",
+                                       FileType::INODE_PAGEFILE,
+                                       kMiniFileLength, 0, 0));
+    }
+
+    // cluster doesn't have poolset
+    {
+        EXPECT_CALL(*topology_, GetPoolsetNameInCluster(_))
+                .WillOnce(Return(
+                        std::vector<std::string>{}));
+        ASSERT_EQ(StatusCode::kPoolsetNotExist,
+                  curvefs_->CreateFile("/file1", "SSD", "owner",
+                                       FileType::INODE_PAGEFILE,
+                                       kMiniFileLength, 0, 0));
+    }
+}
+
+TEST(TestSelectPoolsetByRules, Test) {
+    ASSERT_EQ(kDefaultPoolsetName, SelectPoolsetByRules("/filename", {}));
+
+    {
+        std::map<std::string, std::string> rules{
+            {"/system/", "system"}
+        };
+        ASSERT_EQ("system", SelectPoolsetByRules("/system/file", rules));
+    }
+
+    {
+        std::map<std::string, std::string> rules{
+                {"/system/", "system"}
+        };
+        ASSERT_EQ(kDefaultPoolsetName, SelectPoolsetByRules("/systems", rules));
+    }
+
+    {
+        std::map<std::string, std::string> rules{
+                {"/system/", "system"},
+                {"/systems/", "system1"},
+        };
+        ASSERT_EQ("system1", SelectPoolsetByRules("/systems/file", rules));
+    }
+
+    // subdir rules
+    {
+        std::map<std::string, std::string> rules{
+                {"/system/", "system"},
+                {"/system/sub/", "system-sub"}
+        };
+        ASSERT_EQ("system-sub",
+                  SelectPoolsetByRules("/system/sub/file", rules));
+
+        ASSERT_EQ("system-sub",
+                  SelectPoolsetByRules("/system/sub/sub/file", rules));
     }
 }
 
@@ -914,9 +1100,11 @@ TEST_F(CurveFSTest, testDeleteFile) {
             .Times(1)
             .WillOnce(Return(1ul));
 
-        ClientIpPortType mountPoint("127.0.0.1", 12345);
+        // ClientIpPortType mountPoint("127.0.0.1", 12345);
+        std::vector<butil::EndPoint> mps;
+        mps.emplace_back(butil::EndPoint{});
         EXPECT_CALL(*fileRecordManager_, FindFileMountPoint(_, _))
-            .WillOnce(DoAll(SetArgPointee<1>(mountPoint), Return(true)));
+            .WillOnce(DoAll(SetArgPointee<1>(mps), Return(true)));
 
         ASSERT_EQ(curvefs_->DeleteFile("/file1", kUnitializedFileID, false),
                   StatusCode::kFileOccupied);
@@ -1447,7 +1635,6 @@ TEST_F(CurveFSTest, testRenameFile) {
 
     // new file exist, rename success
     {
-        uint64_t fileId = 10;
         FileInfo fileInfo1;
         FileInfo fileInfo2;
         FileInfo fileInfo3;
@@ -1693,11 +1880,13 @@ TEST_F(CurveFSTest, testRenameFile) {
             .Times(2)
             .WillRepeatedly(Return(1ul));
 
-        ClientIpPortType mountPoint("127.0.0.1", 12345);
+        // ClientIpPortType mountPoint("127.0.0.1", 12345);
+        std::vector<butil::EndPoint> mps;
+        mps.emplace_back(butil::EndPoint{});
         EXPECT_CALL(*fileRecordManager_, FindFileMountPoint(_, _))
             .Times(2)
             .WillOnce(Return(false))
-            .WillOnce(DoAll(SetArgPointee<1>(mountPoint), Return(true)));
+            .WillOnce(DoAll(SetArgPointee<1>(mps), Return(true)));
 
         EXPECT_CALL(*storage_, ListSnapshotFile(_, _, _))
             .Times(2)
@@ -1779,12 +1968,101 @@ TEST_F(CurveFSTest, testExtendFile) {
         .WillOnce(DoAll(SetArgPointee<2>(fileInfo2),
                         Return(StoreStatus::OK)));
 
+        FileInfo modifiedInfo;
         EXPECT_CALL(*storage_, PutFile(_))
-        .Times(1)
-        .WillOnce(Return(StoreStatus::OK));
+            .Times(1)
+            .WillOnce(
+                DoAll(SaveArg<0>(&modifiedInfo), Return(StoreStatus::OK)));
 
         ASSERT_EQ(curvefs_->ExtendFile("/user1/file1",
                                        2 * kMiniFileLength), StatusCode::kOK);
+
+        // previous fileinfo doesn't has throttle params
+        ASSERT_FALSE(modifiedInfo.has_throttleparams());
+    }
+
+    // test enlarge size ok, and doesn't update throttle params
+    {
+        FileInfo fileInfo1;
+        fileInfo1.set_filetype(FileType::INODE_DIRECTORY);
+
+        FileInfo fileInfo2;
+        fileInfo2.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo2.set_length(kMiniFileLength);
+        fileInfo2.set_segmentsize(DefaultSegmentSize);
+        auto* params = fileInfo2.mutable_throttleparams();
+        auto* p1 = params->add_throttleparams();
+        p1->set_type(ThrottleType::IOPS_TOTAL);
+        p1->set_limit(1);
+        auto* p2 = params->add_throttleparams();
+        p2->set_type(ThrottleType::BPS_TOTAL);
+        p2->set_limit(1);
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+        .Times(2)
+        .WillOnce(DoAll(SetArgPointee<2>(fileInfo1),
+                        Return(StoreStatus::OK)))
+        .WillOnce(DoAll(SetArgPointee<2>(fileInfo2),
+                        Return(StoreStatus::OK)));
+
+        FileInfo modifiedInfo;
+        EXPECT_CALL(*storage_, PutFile(_))
+            .Times(1)
+            .WillOnce(
+                DoAll(SaveArg<0>(&modifiedInfo), Return(StoreStatus::OK)));
+
+        ASSERT_EQ(curvefs_->ExtendFile("/user1/file1",
+                                       2 * kMiniFileLength), StatusCode::kOK);
+
+        // previous fileinfo has throttle params and has been modified by user
+        ASSERT_TRUE(modifiedInfo.has_throttleparams());
+        ASSERT_EQ(2, modifiedInfo.throttleparams().throttleparams_size());
+        ASSERT_EQ(
+            1, modifiedInfo.throttleparams().throttleparams()[0].limit());
+        ASSERT_EQ(
+            1, modifiedInfo.throttleparams().throttleparams()[1].limit());
+    }
+
+    // test enlarge size ok, and update throttle params
+    {
+        FileInfo fileInfo1;
+        fileInfo1.set_filetype(FileType::INODE_DIRECTORY);
+
+        FileInfo fileInfo2;
+        fileInfo2.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo2.set_length(kMiniFileLength);
+        fileInfo2.set_segmentsize(DefaultSegmentSize);
+        auto* params = fileInfo2.mutable_throttleparams();
+        auto* p1 = params->add_throttleparams();
+        p1->set_type(ThrottleType::IOPS_TOTAL);
+        p1->set_limit(200);
+        auto* p2 = params->add_throttleparams();
+        p2->set_type(ThrottleType::BPS_TOTAL);
+        p2->set_limit(120 * kMB);
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+        .Times(2)
+        .WillOnce(DoAll(SetArgPointee<2>(fileInfo1),
+                        Return(StoreStatus::OK)))
+        .WillOnce(DoAll(SetArgPointee<2>(fileInfo2),
+                        Return(StoreStatus::OK)));
+
+        FileInfo modifiedInfo;
+        EXPECT_CALL(*storage_, PutFile(_))
+            .Times(1)
+            .WillOnce(
+                DoAll(SaveArg<0>(&modifiedInfo), Return(StoreStatus::OK)));
+
+        ASSERT_EQ(curvefs_->ExtendFile("/user1/file1",
+                                       2 * kMiniFileLength), StatusCode::kOK);
+
+        // previous fileinfo has throttle params and has been modified by user
+        ASSERT_TRUE(modifiedInfo.has_throttleparams());
+        ASSERT_EQ(2, modifiedInfo.throttleparams().throttleparams_size());
+        ASSERT_NE(
+            1, modifiedInfo.throttleparams().throttleparams()[0].limit());
+        ASSERT_NE(
+            1, modifiedInfo.throttleparams().throttleparams()[1].limit());
     }
 
     // test size over maxsize
@@ -2011,9 +2289,11 @@ TEST_F(CurveFSTest, testChangeOwner) {
             .Times(1)
             .WillOnce(Return(StoreStatus::KeyNotExist));
 
-        ClientIpPortType mountPoint("127.0.0.1", 12345);
+        // ClientIpPortType mountPoint("127.0.0.1", 12345);
+        std::vector<butil::EndPoint> mps;
+        mps.emplace_back(butil::EndPoint{});
         EXPECT_CALL(*fileRecordManager_, FindFileMountPoint(_, _))
-            .WillOnce(DoAll(SetArgPointee<1>(mountPoint), Return(true)));
+            .WillOnce(DoAll(SetArgPointee<1>(mps), Return(true)));
 
         ASSERT_EQ(curvefs_->ChangeOwner("/file1", "owner2"),
                   StatusCode::kFileOccupied);
@@ -2032,6 +2312,7 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
         fileInfo2.set_filetype(FileType::INODE_PAGEFILE);
         fileInfo2.set_length(kMiniFileLength);
         fileInfo2.set_segmentsize(DefaultSegmentSize);
+        fileInfo2.set_poolset("default");
 
         EXPECT_CALL(*storage_, GetFile(_, _, _))
         .Times(2)
@@ -2059,6 +2340,7 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
         fileInfo2.set_filetype(FileType::INODE_PAGEFILE);
         fileInfo2.set_length(kMiniFileLength);
         fileInfo2.set_segmentsize(DefaultSegmentSize);
+        fileInfo2.set_poolset("default");
 
         EXPECT_CALL(*storage_, GetFile(_, _, _))
         .Times(2)
@@ -2072,7 +2354,8 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
         .WillOnce(Return(StoreStatus::KeyNotExist));
 
 
-        EXPECT_CALL(*mockChunkAllocator_, AllocateChunkSegment(_, _, _, _, _))
+        EXPECT_CALL(*mockChunkAllocator_,
+                   AllocateChunkSegment(_, _, _, _, _, _))
         .Times(1)
         .WillOnce(Return(true));
 
@@ -2117,6 +2400,7 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
         fileInfo2.set_filetype(FileType::INODE_PAGEFILE);
         fileInfo2.set_length(kMiniFileLength);
         fileInfo2.set_segmentsize(DefaultSegmentSize);
+        fileInfo2.set_poolset("default");
 
         EXPECT_CALL(*storage_, GetFile(_, _, _))
         .Times(2)
@@ -2140,6 +2424,7 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
         fileInfo2.set_filetype(FileType::INODE_PAGEFILE);
         fileInfo2.set_length(kMiniFileLength);
         fileInfo2.set_segmentsize(DefaultSegmentSize);
+        fileInfo2.set_poolset("default");
 
         EXPECT_CALL(*storage_, GetFile(_, _, _))
         .Times(2)
@@ -2163,6 +2448,7 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
         fileInfo2.set_filetype(FileType::INODE_PAGEFILE);
         fileInfo2.set_length(kMiniFileLength);
         fileInfo2.set_segmentsize(DefaultSegmentSize);
+        fileInfo2.set_poolset("default");
 
         EXPECT_CALL(*storage_, GetFile(_, _, _))
         .Times(2)
@@ -2176,7 +2462,8 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
         .WillOnce(Return(StoreStatus::KeyNotExist));
 
 
-        EXPECT_CALL(*mockChunkAllocator_, AllocateChunkSegment(_, _, _, _, _))
+        EXPECT_CALL(*mockChunkAllocator_,
+                   AllocateChunkSegment(_, _, _, _, _, _))
         .Times(1)
         .WillOnce(Return(false));
 
@@ -2195,6 +2482,7 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
         fileInfo2.set_filetype(FileType::INODE_PAGEFILE);
         fileInfo2.set_length(kMiniFileLength);
         fileInfo2.set_segmentsize(DefaultSegmentSize);
+        fileInfo2.set_poolset("default");
 
         EXPECT_CALL(*storage_, GetFile(_, _, _))
         .Times(2)
@@ -2208,7 +2496,8 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
         .WillOnce(Return(StoreStatus::KeyNotExist));
 
 
-        EXPECT_CALL(*mockChunkAllocator_, AllocateChunkSegment(_, _, _, _, _))
+        EXPECT_CALL(*mockChunkAllocator_,
+            AllocateChunkSegment(_, _, _, _, _, _))
         .Times(1)
         .WillOnce(Return(true));
 
@@ -2219,6 +2508,218 @@ TEST_F(CurveFSTest, testGetOrAllocateSegment) {
 
         ASSERT_EQ(curvefs_->GetOrAllocateSegment("/user1/file2",
                   0, true,  &segment), StatusCode::kStorageError);
+    }
+}
+
+TEST_F(CurveFSTest, TestDeAllocateSegment) {
+    const std::string filename = "/TestDeAllocateSegment";
+    const uint64_t offset = 1ull * 1024 * 1024 * 1024;
+
+    // GetFileInfo failed
+    {
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .WillOnce(Return(StoreStatus::InternalError));
+
+        ASSERT_EQ(StatusCode::kStorageError,
+                  curvefs_->DeAllocateSegment(filename, offset));
+    }
+
+    // file type not support
+    {
+        FileInfo fileInfo;
+        fileInfo.set_filetype(FileType::INODE_DIRECTORY);
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(fileInfo), Return(StoreStatus::OK)));
+
+        ASSERT_EQ(StatusCode::kNotSupported,
+                  curvefs_->DeAllocateSegment(filename, offset));
+    }
+
+    // segment offset wrong
+    {
+        FileInfo fileInfo;
+        fileInfo.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo.set_length(100 * kGB);
+        fileInfo.set_segmentsize(1 * kGB);
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .Times(2)
+            .WillRepeatedly(
+                DoAll(SetArgPointee<2>(fileInfo), Return(StoreStatus::OK)));
+
+        ASSERT_EQ(StatusCode::kParaError,
+                  curvefs_->DeAllocateSegment(filename, 100 * kGB));
+        ASSERT_EQ(StatusCode::kParaError,
+                  curvefs_->DeAllocateSegment(filename, 1 * kGB + 1));
+    }
+
+    // file is being cloned
+    {
+        FileInfo fileInfo;
+        fileInfo.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo.set_length(kMiniFileLength);
+        fileInfo.set_segmentsize(DefaultSegmentSize);
+        fileInfo.set_filestatus(FileStatus::kFileBeingCloned);
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(fileInfo), Return(StoreStatus::OK)));
+
+        ASSERT_EQ(StatusCode::kNotSupported,
+                  curvefs_->DeAllocateSegment(filename, offset));
+    }
+
+    // segment not exists
+    {
+        FileInfo fileInfo;
+        fileInfo.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo.set_length(kMiniFileLength);
+        fileInfo.set_segmentsize(DefaultSegmentSize);
+        fileInfo.set_filestatus(FileStatus::kFileCreated);
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(fileInfo), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, GetSegment(_, _, _))
+            .WillOnce(Return(StoreStatus::KeyNotExist));
+
+        ASSERT_EQ(StatusCode::kSegmentNotAllocated,
+                  curvefs_->DeAllocateSegment(filename, offset));
+    }
+
+    // segment offset not equal to argument
+    {
+        FileInfo fileInfo;
+        fileInfo.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo.set_length(kMiniFileLength);
+        fileInfo.set_segmentsize(DefaultSegmentSize);
+        fileInfo.set_filestatus(FileStatus::kFileCreated);
+
+        PageFileSegment segment;
+        segment.set_startoffset(0ull);
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(fileInfo), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, GetSegment(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(segment), Return(StoreStatus::OK)));
+
+        ASSERT_EQ(StatusCode::kParaError,
+                  curvefs_->DeAllocateSegment(filename, offset));
+    }
+
+    // list snapshot failed
+    {
+        FileInfo fileInfo;
+        fileInfo.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo.set_length(kMiniFileLength);
+        fileInfo.set_segmentsize(DefaultSegmentSize);
+        fileInfo.set_filestatus(FileStatus::kFileCreated);
+
+        PageFileSegment segment;
+        segment.set_startoffset(offset);
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(fileInfo), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, GetSegment(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(segment), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, ListSnapshotFile(_, _, _))
+            .WillOnce(Return(StoreStatus::InternalError));
+
+        ASSERT_EQ(StatusCode::kStorageError,
+                  curvefs_->DeAllocateSegment(filename, offset));
+    }
+
+    // file under snapshot
+    {
+        FileInfo fileInfo;
+        fileInfo.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo.set_length(kMiniFileLength);
+        fileInfo.set_segmentsize(DefaultSegmentSize);
+        fileInfo.set_filestatus(FileStatus::kFileCreated);
+
+        PageFileSegment segment;
+        segment.set_startoffset(offset);
+
+        std::vector<FileInfo> snapshotFiles;
+        snapshotFiles.push_back(FileInfo());
+        snapshotFiles.push_back(FileInfo());
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(fileInfo), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, GetSegment(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(segment), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, ListSnapshotFile(_, _, _))
+            .WillOnce(DoAll(SetArgPointee<2>(snapshotFiles),
+                            Return(StoreStatus::OK)));
+
+        ASSERT_EQ(StatusCode::kFileUnderSnapShot,
+                  curvefs_->DeAllocateSegment(filename, offset));
+    }
+
+    // storage discard segment failed
+    {
+        FileInfo fileInfo;
+        fileInfo.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo.set_length(kMiniFileLength);
+        fileInfo.set_segmentsize(DefaultSegmentSize);
+        fileInfo.set_filestatus(FileStatus::kFileCreated);
+
+        PageFileSegment segment;
+        segment.set_startoffset(offset);
+
+        std::vector<FileInfo> snapshotFiles;
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(fileInfo), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, GetSegment(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(segment), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, ListSnapshotFile(_, _, _))
+            .WillOnce(DoAll(SetArgPointee<2>(snapshotFiles),
+                            Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, DiscardSegment(_, _))
+            .WillOnce(Return(StoreStatus::InternalError));
+
+        ASSERT_EQ(StatusCode::kStorageError,
+                  curvefs_->DeAllocateSegment(filename, offset));
+    }
+
+    // storage discard segment success
+    {
+        FileInfo fileInfo;
+        fileInfo.set_filetype(FileType::INODE_PAGEFILE);
+        fileInfo.set_length(kMiniFileLength);
+        fileInfo.set_segmentsize(DefaultSegmentSize);
+        fileInfo.set_filestatus(FileStatus::kFileCreated);
+
+        PageFileSegment segment;
+        segment.set_startoffset(offset);
+
+        std::vector<FileInfo> snapshotFiles;
+
+        EXPECT_CALL(*storage_, GetFile(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(fileInfo), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, GetSegment(_, _, _))
+            .WillOnce(
+                DoAll(SetArgPointee<2>(segment), Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, ListSnapshotFile(_, _, _))
+            .WillOnce(DoAll(SetArgPointee<2>(snapshotFiles),
+                            Return(StoreStatus::OK)));
+        EXPECT_CALL(*storage_, DiscardSegment(_, _))
+            .WillOnce(Return(StoreStatus::OK));
+
+        ASSERT_EQ(StatusCode::kOK,
+                  curvefs_->DeAllocateSegment(filename, offset));
     }
 }
 
@@ -2263,8 +2764,8 @@ TEST_F(CurveFSTest, testCreateSnapshotFile) {
 
         FileInfo info;
         ASSERT_EQ(StatusCode::kOK,
-            curvefs_->RefreshSession(
-                fileName, "", 0 , "", "",  1234, "0.0.5", &info));
+                  curvefs_->RefreshSession(fileName, "", 0, "", "127.0.0.1",
+                                           1234, "0.0.5", &info));
 
         FileInfo snapShotFileInfoRet;
         ASSERT_EQ(curvefs_->CreateSnapShotFile(
@@ -2291,7 +2792,7 @@ TEST_F(CurveFSTest, testCreateSnapshotFile) {
         FileInfo info;
         ASSERT_EQ(StatusCode::kOK,
             curvefs_->RefreshSession(
-                fileName, "", 0 , "", "",  1234, "", &info));
+                fileName, "", 0 , "", "127.0.0.1",  1234, "", &info));
 
         FileInfo snapShotFileInfoRet;
         ASSERT_EQ(curvefs_->CreateSnapShotFile(
@@ -3371,7 +3872,8 @@ TEST_F(CurveFSTest, testCloseFile) {
             .Times(1)
             .WillOnce(Return(StoreStatus::OK));
 
-        ASSERT_EQ(curvefs_->CloseFile("/file1", protoSession.sessionid()),
+        ASSERT_EQ(curvefs_->CloseFile("/file1", protoSession.sessionid(), "",
+                                      kInvalidPort),
                   StatusCode::kOK);
     }
 }
@@ -3552,12 +4054,12 @@ TEST_F(CurveFSTest, testCreateCloneFile) {
     // test parm error
     ASSERT_EQ(curvefs_->CreateCloneFile("/file1", "owner1",
                 FileType::INODE_DIRECTORY, kMiniFileLength, kStartSeqNum,
-                curvefs_->GetDefaultChunkSize(), 0, 0, nullptr),
+                curvefs_->GetDefaultChunkSize(), 0, 0, "default", nullptr),
                 StatusCode::kParaError);
 
     ASSERT_EQ(curvefs_->CreateCloneFile("/file1", "owner1",
                 FileType::INODE_PAGEFILE, kMiniFileLength - 1, kStartSeqNum,
-                curvefs_->GetDefaultChunkSize(), 0, 0, nullptr),
+                curvefs_->GetDefaultChunkSize(), 0, 0, "default", nullptr),
                 StatusCode::kParaError);
 
     {
@@ -3568,7 +4070,7 @@ TEST_F(CurveFSTest, testCreateCloneFile) {
 
         auto statusCode = curvefs_->CreateCloneFile("/file1", "owner1",
                     FileType::INODE_PAGEFILE, kMiniFileLength, kStartSeqNum,
-                    curvefs_->GetDefaultChunkSize(), 0, 0, nullptr);
+                    curvefs_->GetDefaultChunkSize(), 0, 0, "default", nullptr);
         ASSERT_EQ(statusCode, StatusCode::kFileExists);
     }
 
@@ -3580,7 +4082,7 @@ TEST_F(CurveFSTest, testCreateCloneFile) {
 
         auto statusCode = curvefs_->CreateCloneFile("/file1", "owner1",
                     FileType::INODE_PAGEFILE, kMiniFileLength, kStartSeqNum,
-                    curvefs_->GetDefaultChunkSize(), 0, 0, nullptr);
+                    curvefs_->GetDefaultChunkSize(), 0, 0, "default", nullptr);
         ASSERT_EQ(statusCode, StatusCode::kStorageError);
     }
 
@@ -3596,7 +4098,7 @@ TEST_F(CurveFSTest, testCreateCloneFile) {
 
         auto statusCode = curvefs_->CreateCloneFile("/file1", "owner1",
                     FileType::INODE_PAGEFILE, kMiniFileLength, kStartSeqNum,
-                    curvefs_->GetDefaultChunkSize(), 0, 0, nullptr);
+                    curvefs_->GetDefaultChunkSize(), 0, 0, "default", nullptr);
         ASSERT_EQ(statusCode, StatusCode::kStorageError);
     }
 
@@ -3616,7 +4118,7 @@ TEST_F(CurveFSTest, testCreateCloneFile) {
 
         auto statusCode = curvefs_->CreateCloneFile("/file1", "owner1",
                     FileType::INODE_PAGEFILE, kMiniFileLength, kStartSeqNum,
-                    curvefs_->GetDefaultChunkSize(), 0, 0, nullptr);
+                    curvefs_->GetDefaultChunkSize(), 0, 0, "default", nullptr);
         ASSERT_EQ(statusCode, StatusCode::kStorageError);
     }
     {
@@ -3636,7 +4138,8 @@ TEST_F(CurveFSTest, testCreateCloneFile) {
         FileInfo fileInfo;
         auto statusCode = curvefs_->CreateCloneFile("/file1", "owner1",
                     FileType::INODE_PAGEFILE, kMiniFileLength, kStartSeqNum,
-                    curvefs_->GetDefaultChunkSize(), 0, 0, &fileInfo);
+                    curvefs_->GetDefaultChunkSize(), 0, 0,
+                    "default", &fileInfo);
         ASSERT_EQ(statusCode, StatusCode::kOK);
         ASSERT_EQ(fileInfo.filename(), "file1");
         ASSERT_EQ(fileInfo.owner(), "owner1");
@@ -3646,6 +4149,7 @@ TEST_F(CurveFSTest, testCreateCloneFile) {
         ASSERT_EQ(fileInfo.segmentsize(), DefaultSegmentSize);
         ASSERT_EQ(fileInfo.chunksize(), curvefs_->GetDefaultChunkSize());
         ASSERT_EQ(fileInfo.seqnum(), kStartSeqNum);
+        ASSERT_TRUE(fileInfo.has_throttleparams());
     }
 }
 
@@ -4121,11 +4625,19 @@ TEST_F(CurveFSTest, TestUpdateFileThrottleParams) {
     }
 }
 
-int main(int argc, char **argv) {
-    ::testing::InitGoogleTest(&argc, argv);
-    ::testing::InitGoogleMock(&argc, argv);
+TEST(StripeParamTest, Test) {
+    constexpr uint64_t segmentSize = 1ULL * 1024 * 1024 * 1024;  // 1GiB
+    constexpr uint64_t chunkSize = 16ULL * 1024 * 1024;          // 16MiB
 
-    return RUN_ALL_TESTS();
+    auto rc = CheckStripeParam(segmentSize, chunkSize, 4096, 1);
+    EXPECT_EQ(StatusCode::kParaError, rc);
+
+    rc = CheckStripeParam(segmentSize, chunkSize, 4096, 128);
+    EXPECT_EQ(StatusCode::kParaError, rc);
+
+    rc = CheckStripeParam(segmentSize, chunkSize, 4096,
+                          segmentSize / chunkSize);
+    EXPECT_EQ(StatusCode::kOK, rc);
 }
 
 }  // namespace mds

@@ -54,7 +54,7 @@ class TestSnapshotCoreImpl : public ::testing::Test {
         dataStore_ = std::make_shared<MockSnapshotDataStore>();
 
         option.mdsSessionTimeUs = 0;
-        option.chunkSplitSize = 1024u * 1024u;
+        option.chunkSplitSize = 8 * 1024u * 1024u;
         option.checkSnapshotStatusIntervalMs = 1000u;
         option.maxSnapshotLimit = 64;
         option.snapshotCoreThreadNum = 1;
@@ -394,9 +394,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -456,6 +457,10 @@ TEST_F(TestSnapshotCoreImpl,
     info2.SetStatus(Status::done);
     snapInfos.push_back(info);
     snapInfos.push_back(info2);
+
+    // pending task
+    SnapshotInfo info3("uuid3", user, fileName, "snap3");
+    snapInfos.push_back(info3);
 
     EXPECT_CALL(*metaStore_, GetSnapshotList(fileName, _))
         .Times(2)
@@ -613,9 +618,9 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeInternalError));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillOnce(Return(kErrCodeInternalError))
         .WillOnce(Return(kErrCodeSuccess));
 
     core_->HandleCreateSnapshotTask(task);
@@ -655,9 +660,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeInternalError));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeInternalError));
+        .WillOnce(Return(kErrCodeInternalError));
 
     core_->HandleCreateSnapshotTask(task);
 
@@ -698,9 +704,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     EXPECT_CALL(*client_, GetSnapshotSegmentInfo(fileName,
           user,
@@ -747,9 +754,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -831,9 +839,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -921,9 +930,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -979,7 +989,7 @@ TEST_F(TestSnapshotCoreImpl,
     std::vector<SnapshotInfo> snapInfos;
     SnapshotInfo info2(uuid2, user, fileName, desc2);
     info.SetSeqNum(seqNum);
-    info2.SetSeqNum(seqNum - 1);  //上一个快照
+    info2.SetSeqNum(seqNum - 1);  // 上一个快照
     info2.SetStatus(Status::done);
     snapInfos.push_back(info);
     snapInfos.push_back(info2);
@@ -1037,9 +1047,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -1168,9 +1179,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -1306,9 +1318,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -1449,9 +1462,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -1594,9 +1608,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -1742,9 +1757,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -1890,9 +1906,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -2351,6 +2368,7 @@ TEST_F(TestSnapshotCoreImpl,
 
     std::vector<SnapshotInfo> snapInfos;
     SnapshotInfo info2(uuid2, user, fileName, desc2);
+    info2.SetSeqNum(seqNum + 1);
     info2.SetStatus(Status::done);
     snapInfos.push_back(info);
     snapInfos.push_back(info2);
@@ -2413,6 +2431,7 @@ TEST_F(TestSnapshotCoreImpl,
 
     std::vector<SnapshotInfo> snapInfos;
     SnapshotInfo info2(uuid2, user, fileName, desc2);
+    info2.SetSeqNum(seqNum + 1);
     info2.SetStatus(Status::done);
     snapInfos.push_back(info);
     snapInfos.push_back(info2);
@@ -2466,6 +2485,7 @@ TEST_F(TestSnapshotCoreImpl,
 
     std::vector<SnapshotInfo> snapInfos;
     SnapshotInfo info2(uuid2, user, fileName, desc2);
+    info2.SetSeqNum(seqNum + 1);
     info2.SetStatus(Status::done);
     snapInfos.push_back(info);
     snapInfos.push_back(info2);
@@ -2528,6 +2548,7 @@ TEST_F(TestSnapshotCoreImpl,
 
     std::vector<SnapshotInfo> snapInfos;
     SnapshotInfo info2(uuid2, user, fileName, desc2);
+    info2.SetSeqNum(seqNum + 1);
     info2.SetStatus(Status::done);
     snapInfos.push_back(info);
     snapInfos.push_back(info2);
@@ -2604,9 +2625,8 @@ TEST_F(TestSnapshotCoreImpl, TestHandleCreateSnapshotTaskCancelSuccess) {
                     Return(LIBCURVE_ERROR::OK)));
 
 
-    EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -2775,13 +2795,11 @@ TEST_F(TestSnapshotCoreImpl,
 
 
     // 此处捕获task，设置cancel
-    EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(
-               Invoke([task](const SnapshotInfo &snapinfo){
-                    task->Cancel();
-                    return kErrCodeSuccess;
-                   }));
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Invoke([task](const UUID& uuid, CASFunc cas) {
+            task->Cancel();
+            return kErrCodeSuccess;
+        }));
 
     // 进入cancel
     EXPECT_CALL(*client_, DeleteSnapshot(fileName, user, seqNum))
@@ -2830,9 +2848,8 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
-    EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(2)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;
@@ -2938,9 +2955,10 @@ TEST_F(TestSnapshotCoreImpl,
                     Return(LIBCURVE_ERROR::OK)));
 
 
+    EXPECT_CALL(*metaStore_, CASSnapshot(_, _))
+        .WillOnce(Return(kErrCodeSuccess));
     EXPECT_CALL(*metaStore_, UpdateSnapshot(_))
-        .Times(3)
-        .WillRepeatedly(Return(kErrCodeSuccess));
+        .WillOnce(Return(kErrCodeSuccess));
 
     LogicPoolID lpid1 = 1;
     CopysetID cpid1 = 1;

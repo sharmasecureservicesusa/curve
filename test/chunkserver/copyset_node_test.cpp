@@ -23,8 +23,6 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 #include <brpc/server.h>
-#include <gmock/gmock-more-actions.h>
-#include <gmock/gmock-generated-function-mockers.h>
 
 #include <memory>
 #include <cstdio>
@@ -131,6 +129,7 @@ class CopysetNodeTest : public ::testing::Test {
         defaultOptions_.raftMetaUri = copysetUri;
         defaultOptions_.raftSnapshotUri = copysetUri;
         defaultOptions_.loadConcurrency = 5;
+        defaultOptions_.syncConcurrency = 20;
         defaultOptions_.checkRetryTimes = 3;
         defaultOptions_.finishLoadMargin = 1000;
 
@@ -144,6 +143,7 @@ class CopysetNodeTest : public ::testing::Test {
         defaultOptions_.chunkFilePool =
             std::make_shared<FilePool>(fs);
         defaultOptions_.trash = std::make_shared<Trash>();
+        defaultOptions_.enableOdsyncWhenOpenChunkFile = true;
     }
 
     void TearDown() {
@@ -158,7 +158,6 @@ class CopysetNodeTest : public ::testing::Test {
 TEST_F(CopysetNodeTest, error_test) {
     std::shared_ptr<LocalFileSystem>
         fs(LocalFsFactory::CreateFs(FileSystemType::EXT4, ""));    //NOLINT
-    const uint32_t kMaxChunkSize = 16 * 1024 * 1024;
     std::string rmCmd("rm -f ");
     rmCmd += kCurveConfEpochFilename;
 
@@ -171,7 +170,7 @@ TEST_F(CopysetNodeTest, error_test) {
         files.push_back("test-1.txt");
         files.push_back("test-2.txt");
 
-        char *json = "{\"logicPoolId\":123,\"copysetId\":1345,\"epoch\":0,\"checksum\":774340440}";  // NOLINT
+        const char *json = "{\"logicPoolId\":123,\"copysetId\":1345,\"epoch\":0,\"checksum\":774340440}";  // NOLINT
         std::string jsonStr(json);
 
         CopysetNode copysetNode(logicPoolID, copysetID, conf);
@@ -194,6 +193,7 @@ TEST_F(CopysetNodeTest, error_test) {
         EXPECT_CALL(*mockfs, List(_, _)).Times(1).WillOnce(Return(-1));
 
         copysetNode.on_snapshot_save(&writer, &closure);
+        copysetNode.WaitSnapshotDone();
         LOG(INFO) << closure.status().error_cstr();
     }
 
@@ -220,6 +220,7 @@ TEST_F(CopysetNodeTest, error_test) {
         EXPECT_CALL(*mockfs, Open(_, _)).Times(1).WillOnce(Return(-1));
 
         copysetNode.on_snapshot_save(&writer, &closure);
+        copysetNode.WaitSnapshotDone();
         LOG(INFO) << closure.status().error_cstr();
     }
     // on_snapshot_save: success
@@ -231,7 +232,7 @@ TEST_F(CopysetNodeTest, error_test) {
         files.push_back("test-1.txt");
         files.push_back("test-2.txt");
 
-        char *json = "{\"logicPoolId\":123,\"copysetId\":1345,\"epoch\":0,\"checksum\":774340440}";  // NOLINT
+        const char *json = "{\"logicPoolId\":123,\"copysetId\":1345,\"epoch\":0,\"checksum\":774340440}";  // NOLINT
         std::string jsonStr(json);
 
         CopysetNode copysetNode(logicPoolID, copysetID, conf);
@@ -254,6 +255,69 @@ TEST_F(CopysetNodeTest, error_test) {
             .WillOnce(DoAll(SetArgPointee<1>(files), Return(0)));
 
         copysetNode.on_snapshot_save(&writer, &closure);
+        copysetNode.WaitSnapshotDone();
+    }
+
+    // on_snapshot_save: success, enableOdsyncWhenOpenChunkFile_ = false
+    {
+        LogicPoolID logicPoolID = 123;
+        CopysetID copysetID = 1345;
+        Configuration conf;
+        std::vector<std::string> files;
+        files.push_back("test-1.txt");
+        files.push_back("test-2.txt");
+
+        const char *json = "{\"logicPoolId\":123,\"copysetId\":1345,\"epoch\":0,\"checksum\":774340440}";  // NOLINT
+        std::string jsonStr(json);
+
+        CopysetNode copysetNode(logicPoolID, copysetID, conf);
+        defaultOptions_.enableOdsyncWhenOpenChunkFile = false;
+        defaultOptions_.syncConcurrency = 20;
+        defaultOptions_.syncChunkLimit = 2 * 1024 * 1024;
+        defaultOptions_.syncThreshold = 65536;
+        ASSERT_EQ(0, copysetNode.Init(defaultOptions_));
+        FakeClosure closure;
+        FakeSnapshotWriter writer;
+        std::shared_ptr<MockLocalFileSystem>
+            mockfs = std::make_shared<MockLocalFileSystem>();
+        std::unique_ptr<ConfEpochFile>
+            epochFile(new ConfEpochFile(mockfs));;
+
+        copysetNode.SetLocalFileSystem(mockfs);
+        copysetNode.SetConfEpochFile(std::move(epochFile));
+        EXPECT_CALL(*mockfs, Open(_, _)).Times(1).WillOnce(Return(10));
+        EXPECT_CALL(*mockfs, Write(_, Matcher<const char*>(_), _, _)).Times(1)
+            .WillOnce(Return(jsonStr.size()));
+        EXPECT_CALL(*mockfs, Fsync(_)).Times(1).WillOnce(Return(0));
+        EXPECT_CALL(*mockfs, Close(_)).Times(1).WillOnce(Return(0));
+        EXPECT_CALL(*mockfs, List(_, _)).Times(1)
+            .WillOnce(DoAll(SetArgPointee<1>(files), Return(0)));
+
+        copysetNode.on_snapshot_save(&writer, &closure);
+        copysetNode.WaitSnapshotDone();
+    }
+    // ShipToSync & handle sync time out
+    {
+        CopysetNode::copysetSyncPool_ =
+            std::make_shared<common::TaskThreadPool<>>();
+        LogicPoolID logicPoolID = 123;
+        CopysetID copysetID = 1345;
+        Configuration conf;
+        CopysetNode copysetNode(logicPoolID, copysetID, conf);
+
+        defaultOptions_.enableOdsyncWhenOpenChunkFile = false;
+        defaultOptions_.syncConcurrency = 20;
+        defaultOptions_.syncChunkLimit = 2 * 1024 * 1024;
+        defaultOptions_.syncThreshold = 65536;
+        ASSERT_EQ(0, copysetNode.Init(defaultOptions_));
+
+        ChunkID id1 = 100;
+        ChunkID id2 = 200;
+        ChunkID id3 = 100;
+        copysetNode.ShipToSync(id1);
+        copysetNode.ShipToSync(id2);
+        copysetNode.ShipToSync(id3);
+        copysetNode.HandleSyncTimerOut();
     }
 
     // on_snapshot_load: Dir not exist, File not exist, data init success
@@ -273,7 +337,8 @@ TEST_F(CopysetNodeTest, error_test) {
         DataStoreOptions options;
         options.baseDir = "./test-temp";
         options.chunkSize = 16 * 1024 * 1024;
-        options.pageSize = 4 * 1024;
+        options.metaPageSize = 4 * 1024;
+        options.blockSize = 4 * 1024;
         std::shared_ptr<FakeCSDataStore> dataStore =
             std::make_shared<FakeCSDataStore>(options, fs);
         copysetNode.SetCSDateStore(dataStore);
@@ -301,7 +366,8 @@ TEST_F(CopysetNodeTest, error_test) {
         DataStoreOptions options;
         options.baseDir = "./test-temp";
         options.chunkSize = 16 * 1024 * 1024;
-        options.pageSize = 4 * 1024;
+        options.metaPageSize = 4 * 1024;
+        options.blockSize = 4 * 1024;
         std::shared_ptr<FakeCSDataStore> dataStore =
             std::make_shared<FakeCSDataStore>(options, fs);
         copysetNode.SetCSDateStore(dataStore);
@@ -525,7 +591,6 @@ TEST_F(CopysetNodeTest, error_test) {
 TEST_F(CopysetNodeTest, get_conf_change) {
     std::shared_ptr<LocalFileSystem>
         fs(LocalFsFactory::CreateFs(FileSystemType::EXT4, ""));    //NOLINT
-    const uint32_t kMaxChunkSize = 16 * 1024 * 1024;
     std::string rmCmd("rm -f ");
     rmCmd += kCurveConfEpochFilename;
 
@@ -729,7 +794,6 @@ TEST_F(CopysetNodeTest, get_conf_change) {
 TEST_F(CopysetNodeTest, get_hash) {
     std::shared_ptr<LocalFileSystem>
         fs(LocalFsFactory::CreateFs(FileSystemType::EXT4, ""));    //NOLINT
-    const uint32_t kMaxChunkSize = 16 * 1024 * 1024;
     std::string rmCmd("rm -f ");
     rmCmd += kCurveConfEpochFilename;
 
@@ -1015,6 +1079,55 @@ TEST_F(CopysetNodeTest, get_leader_status) {
                   leaderStatus.committed_index);
         ASSERT_EQ(mockLeaderStatus.known_applied_index,
                   leaderStatus.known_applied_index);
+    }
+}
+
+TEST_F(CopysetNodeTest, is_lease_leader) {
+    LogicPoolID logicPoolID = 1;
+    CopysetID copysetID = 1;
+    Configuration conf;
+    std::shared_ptr<MockNode> mockNode
+            = std::make_shared<MockNode>(logicPoolID,
+                                         copysetID);
+    CopysetNode copysetNode(logicPoolID, copysetID, conf);
+    copysetNode.Init(defaultOptions_);
+    copysetNode.SetCopysetNode(mockNode);
+
+    EXPECT_FALSE(copysetNode.IsLeaderTerm());
+    EXPECT_EQ(-1, copysetNode.LeaderTerm());
+
+    // not leader now
+    {
+        std::vector<braft::LeaseState> states = {
+            braft::LEASE_DISABLED,
+            braft::LEASE_VALID,
+            braft::LEASE_NOT_READY,
+            braft::LEASE_EXPIRED
+        };
+        braft::LeaderLeaseStatus status;
+        for (auto &state : states) {
+            status.state = state;
+            ASSERT_FALSE(copysetNode.IsLeaseLeader(status));
+        }
+    }
+
+    // ABA problem, current node is term 8(on leader start),
+    // but leader lease term is 10
+    {
+        copysetNode.on_leader_start(8);
+        braft::LeaderLeaseStatus status;
+        status.term = 10;
+        status.state = braft::LEASE_NOT_READY;
+        ASSERT_FALSE(copysetNode.IsLeaseLeader(status));
+    }
+
+    // normal condition
+    {
+        copysetNode.on_leader_start(10);
+        braft::LeaderLeaseStatus status;
+        status.term = 10;
+        status.state = braft::LEASE_VALID;
+        ASSERT_TRUE(copysetNode.IsLeaseLeader(status));
     }
 }
 

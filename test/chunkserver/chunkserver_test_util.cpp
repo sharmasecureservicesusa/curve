@@ -35,15 +35,17 @@
 #include <string>
 #include <utility>
 
+#include "src/common/concurrent/task_thread_pool.h"
 #include "src/common/crc32.h"
 #include "src/chunkserver/copyset_node.h"
 #include "src/chunkserver/copyset_node_manager.h"
 #include "src/chunkserver/cli.h"
 #include "test/chunkserver/fake_datastore.h"
-#include "src/chunkserver/uri_paser.h"
+#include "src/common/uri_parser.h"
 #include "src/chunkserver/concurrent_apply/concurrent_apply.h"
 
 using ::curve::chunkserver::concurrent::ConcurrentApplyOption;
+using ::curve::common::UriParser;
 
 namespace curve {
 namespace chunkserver {
@@ -87,12 +89,16 @@ std::shared_ptr<FilePool> InitFilePool(std::shared_ptr<LocalFileSystem> fsptr,  
     /**
      * 持久化FilePool meta file
      */
+
+    FilePoolMeta meta;
+    meta.chunkSize = chunkfileSize;
+    meta.metaPageSize = metaPageSize;
+    meta.hasBlockSize = true;
+    meta.blockSize = 4096;
+    meta.filePoolPath = dirname;
+
     int ret = curve::chunkserver::FilePoolHelper::PersistEnCodeMetaInfo(
-                                                fsptr,
-                                                chunkfileSize,
-                                                metaPageSize,
-                                                dirname,
-                                                metaPath);
+        fsptr, meta, metaPath);
 
     if (ret == -1) {
         LOG(ERROR) << "persist chunkfile pool meta info failed!";
@@ -191,7 +197,8 @@ int StartChunkserver(const char *ip,
     DataStoreOptions options;
     options.baseDir = "./test-temp";
     options.chunkSize = 16 * 1024 * 1024;
-    options.pageSize = 4 * 1024;
+    options.metaPageSize = 4 * 1024;
+    options.blockSize = 4 * 1024;
     std::shared_ptr<FakeCSDataStore> dataStore =
         std::make_shared<FakeCSDataStore>(options, fs);
     copysetNode->SetCSDateStore(dataStore);
@@ -203,6 +210,8 @@ int StartChunkserver(const char *ip,
 
     CopysetNodeManager::GetInstance().DeleteCopysetNode(logicPoolId, copysetId);
     copysetNodeOptions.concurrentapply->Stop();
+
+    return 0;
 }
 
 butil::Status WaitLeader(const LogicPoolID &logicPoolId,
@@ -283,7 +292,6 @@ int TestCluster::StartPeer(const PeerId &peerId,
     options.snapshotIntervalS = snapshotIntervalS_;
     options.electionTimeoutMs = electionTimeoutMs_;
     options.catchupMargin = catchupMargin_;
-
     peer->options = options;
 
     pid_t pid = ::fork();

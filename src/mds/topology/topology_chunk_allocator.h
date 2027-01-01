@@ -26,12 +26,14 @@
 #include <vector>
 #include <memory>
 #include <functional>
+#include <string>
 #include <map>
 
 #include "src/mds/topology/topology.h"
 #include "proto/nameserver2.pb.h"
 #include "src/common/concurrent/concurrent.h"
 #include "src/mds/topology/topology_item.h"
+#include "src/mds/topology/topology_stat.h"
 #include "src/mds/nameserver2/allocstatistic/alloc_statistic.h"
 
 namespace curve {
@@ -45,32 +47,83 @@ enum class ChoosePoolPolicy {
     kWeight,
 };
 
+class ChunkFilePoolAllocHelp {
+ public:
+    ChunkFilePoolAllocHelp()
+        : useChunkFilepool(false), useChunkFilePoolAsWalPool(false),
+          ChunkFilePoolPoolWalReserve(0) {}
+    ~ChunkFilePoolAllocHelp() {}
+    void
+    UpdateChunkFilePoolAllocConfig(bool useChunkFilepool_,
+                                   bool useChunkFilePoolAsWalPool_,
+                                   uint32_t useChunkFilePoolAsWalPoolReserve_) {
+        useChunkFilepool.store(useChunkFilepool_, std::memory_order_release);
+        useChunkFilePoolAsWalPool.store(useChunkFilePoolAsWalPool_,
+                                        std::memory_order_release);
+        ChunkFilePoolPoolWalReserve.store(useChunkFilePoolAsWalPoolReserve_,
+                                          std::memory_order_release);
+    }
+    bool GetUseChunkFilepool() {
+        return useChunkFilepool.load(std::memory_order_acquire);
+    }
+    // After removing the reserved space, the remaining percentage
+    uint32_t GetAvailable() {
+        if (useChunkFilePoolAsWalPool.load(std::memory_order_acquire)) {
+            return 100 -
+                   ChunkFilePoolPoolWalReserve.load(std::memory_order_acquire);
+        } else {
+            return 100;
+        }
+    }
+
+ private:
+    // use chunkfile as allocation condition
+    std::atomic<bool> useChunkFilepool;
+    std::atomic<bool> useChunkFilePoolAsWalPool;
+    // Reserve extra space for walpool
+    std::atomic<uint32_t> ChunkFilePoolPoolWalReserve;
+};
+
 class TopologyChunkAllocator {
  public:
     TopologyChunkAllocator() {}
     virtual ~TopologyChunkAllocator() {}
     virtual bool AllocateChunkRandomInSingleLogicalPool(
         ::curve::mds::FileType fileType,
+        const std::string& pstName,
         uint32_t chunkNumer,
         ChunkSizeType chunkSize,
         std::vector<CopysetIdInfo> *infos) = 0;
     virtual bool AllocateChunkRoundRobinInSingleLogicalPool(
         ::curve::mds::FileType fileType,
+        const std::string &pstName,
         uint32_t chunkNumer,
         ChunkSizeType chunkSize,
         std::vector<CopysetIdInfo> *infos) = 0;
+    virtual void GetRemainingSpaceInLogicalPool(
+        const std::vector<PoolIdType>& logicalPools,
+        std::map<PoolIdType, double>* remianingSpace,
+        const std::string& pstName) = 0;
+
+    virtual void UpdateChunkFilePoolAllocConfig(
+        bool useChunkFilepool_, bool useChunkFilePoolAsWalPool_,
+        uint32_t useChunkFilePoolAsWalPoolReserve_) = 0;
 };
 
 class TopologyChunkAllocatorImpl : public TopologyChunkAllocator {
  public:
-    TopologyChunkAllocatorImpl(std::shared_ptr<Topology> topology,
+    TopologyChunkAllocatorImpl(
+        std::shared_ptr<Topology> topology,
         std::shared_ptr<AllocStatistic> allocStatistic,
+        std::shared_ptr<TopologyStat> topologyStat,
+        std::shared_ptr<ChunkFilePoolAllocHelp> ChunkFilePoolAllocHelp,
         const TopologyOption &option)
-        : topology_(topology),
-        allocStatistic_(allocStatistic),
-        poolUsagePercentLimit_(option.PoolUsagePercentLimit),
-        policy_(static_cast<ChoosePoolPolicy>(option.choosePoolPolicy)),
-        enableLogicalPoolStatus_(option.enableLogicalPoolStatus) {
+        : topology_(topology), allocStatistic_(allocStatistic),
+          available_(option.PoolUsagePercentLimit),
+          topoStat_(topologyStat),
+          chunkFilePoolAllocHelp_(ChunkFilePoolAllocHelp),
+          policy_(static_cast<ChoosePoolPolicy>(option.choosePoolPolicy)),
+          enableLogicalPoolStatus_(option.enableLogicalPoolStatus) {
         std::srand(std::time(nullptr));
     }
     ~TopologyChunkAllocatorImpl() {}
@@ -89,6 +142,7 @@ class TopologyChunkAllocatorImpl : public TopologyChunkAllocator {
      */
     bool AllocateChunkRandomInSingleLogicalPool(
         curve::mds::FileType fileType,
+        const std::string& pstName,
         uint32_t chunkNumber,
         ChunkSizeType chunkSize,
         std::vector<CopysetIdInfo> *infos) override;
@@ -106,9 +160,22 @@ class TopologyChunkAllocatorImpl : public TopologyChunkAllocator {
      */
     bool AllocateChunkRoundRobinInSingleLogicalPool(
         curve::mds::FileType fileType,
+        const std::string &pstName,
         uint32_t chunkNumber,
         ChunkSizeType chunkSize,
         std::vector<CopysetIdInfo> *infos) override;
+    void GetRemainingSpaceInLogicalPool(
+        const std::vector<PoolIdType>& logicalPools,
+        std::map<PoolIdType, double>* remianingSpace,
+        const std::string& pstName) override;
+
+    void UpdateChunkFilePoolAllocConfig(bool useChunkFilepool_,
+            bool useChunkFilePoolAsWalPool_,
+            uint32_t useChunkFilePoolAsWalPoolReserve_) override {
+              chunkFilePoolAllocHelp_->UpdateChunkFilePoolAllocConfig(
+                useChunkFilepool_, useChunkFilePoolAsWalPool_,
+                useChunkFilePoolAsWalPoolReserve_);
+        }
 
  private:
     /**
@@ -121,6 +188,7 @@ class TopologyChunkAllocatorImpl : public TopologyChunkAllocator {
      * @retval false if failed
      */
     bool ChooseSingleLogicalPool(curve::mds::FileType fileType,
+        const std::string& pstName,
         PoolIdType *poolOut);
 
  private:
@@ -129,9 +197,17 @@ class TopologyChunkAllocatorImpl : public TopologyChunkAllocator {
     // allocation statistic module
     std::shared_ptr<AllocStatistic> allocStatistic_;
 
-    // usage limit of pool
-    uint32_t poolUsagePercentLimit_;
+    // usage limit percentage of pool
+    uint32_t available_;
 
+    /**
+     * @brief topology statistic module
+     */
+    std::shared_ptr<TopologyStat> topoStat_;
+    /**
+     * @brief chunkfilepool help with capacity allocation
+     */
+    std::shared_ptr<ChunkFilePoolAllocHelp> chunkFilePoolAllocHelp_;
     /**
      * @brief starting point of round robin for (copysets of) every logical pool
      */
@@ -164,10 +240,8 @@ class AllocateChunkPolicy {
      * @retval false if failed
      */
     static bool AllocateChunkRandomInSingleLogicalPool(
-        std::vector<CopySetIdType> copySetIds,
-        PoolIdType logicalPoolId,
-        uint32_t chunkNumber,
-        std::vector<CopysetIdInfo> *infos);
+        std::vector<CopySetIdType> copySetIds, PoolIdType logicalPoolId,
+        uint32_t chunkNumber, std::vector<CopysetIdInfo> *infos);
 
     /**
      * @brief allocate chunks by round robin in a single logical pool
@@ -187,10 +261,8 @@ class AllocateChunkPolicy {
      * @retval false if failed
      */
     static bool AllocateChunkRoundRobinInSingleLogicalPool(
-        std::vector<CopySetIdType> copySetIds,
-        PoolIdType logicalPoolId,
-        uint32_t *nextIndex,
-        uint32_t chunkNumber,
+        std::vector<CopySetIdType> copySetIds, PoolIdType logicalPoolId,
+        uint32_t *nextIndex, uint32_t chunkNumber,
         std::vector<CopysetIdInfo> *infos);
 
     /**
@@ -215,11 +287,10 @@ class AllocateChunkPolicy {
      * @retval true if succeeded
      * @retval false if failed
      */
-    static bool ChooseSingleLogicalPoolRandom(
-        const std::vector<PoolIdType> &pools,
-        PoolIdType *poolIdOut);
+    static bool
+    ChooseSingleLogicalPoolRandom(const std::vector<PoolIdType> &pools,
+                                  PoolIdType *poolIdOut);
 };
-
 
 
 }  // namespace topology

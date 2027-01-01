@@ -126,6 +126,13 @@ class MockTopologyService : public TopologyService {
         const ListLogicalPoolRequest *request,
         ListLogicalPoolResponse *response,
         Closure *done));
+
+    MOCK_METHOD4(SetLogicalPoolScanState,
+                 void(RpcController* controller,
+                      const SetLogicalPoolScanStateRequest* request,
+                      SetLogicalPoolScanStateResponse* response,
+                      Closure* done));
+
     MOCK_METHOD4(GetChunkServerListInCopySets,
         void(RpcController *controller,
         const GetChunkServerListInCopySetsRequest *request,
@@ -141,6 +148,12 @@ class MockTopologyService : public TopologyService {
         const GetCopySetsInClusterRequest *request,
         GetCopySetsInClusterResponse *response,
         Closure *done));
+
+    MOCK_METHOD4(GetCopyset, void(RpcController* controller,
+                                  const GetCopysetRequest* request,
+                                  GetCopysetResponse* response,
+                                  Closure* done));
+
     MOCK_METHOD4(GetClusterInfo,
         void(RpcController *controller,
         const GetClusterInfoRequest *request,

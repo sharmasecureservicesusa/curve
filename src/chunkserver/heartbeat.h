@@ -38,7 +38,9 @@
 #include "src/chunkserver/copyset_node_manager.h"
 #include "src/common/wait_interval.h"
 #include "src/common/concurrent/concurrent.h"
+#include "src/chunkserver/scan_manager.h"
 #include "proto/heartbeat.pb.h"
+#include "proto/scan.pb.h"
 
 using ::curve::common::Thread;
 
@@ -53,11 +55,6 @@ using CandidateError    = curve::mds::heartbeat::CandidateError;
 using TaskStatus        = butil::Status;
 using CopysetNodePtr    = std::shared_ptr<CopysetNode>;
 
-static uint64_t GetAtomicUint64(void* arg) {
-    std::atomic<uint64_t>* v = (std::atomic<uint64_t> *)arg;
-    return v->load(std::memory_order_acquire);
-}
-
 /**
  * 心跳子系统选项
  */
@@ -71,8 +68,10 @@ struct HeartbeatOptions {
     uint32_t                intervalSec;
     uint32_t                timeout;
     CopysetNodeManager*     copysetNodeManager;
+    ScanManager*            scanManager;
 
     std::shared_ptr<LocalFileSystem> fs;
+    std::shared_ptr<FilePool> chunkFilePool;
 };
 
 /**
@@ -186,10 +185,11 @@ class Heartbeat {
 
     // 模块初始化时间, unix时间
     uint64_t startUpTime_;
+
+    ScanManager *scanMan_;
 };
 
 }  // namespace chunkserver
 }  // namespace curve
 
 #endif  // SRC_CHUNKSERVER_HEARTBEAT_H_
-

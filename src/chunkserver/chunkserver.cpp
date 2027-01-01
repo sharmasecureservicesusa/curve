@@ -20,35 +20,39 @@
  * Author: lixiaocui
  */
 
-#include <glog/logging.h>
+#include "src/chunkserver/chunkserver.h"
 
-#include <butil/endpoint.h>
 #include <braft/builtin_service_impl.h>
 #include <braft/raft_service.h>
 #include <braft/storage.h>
+#include <butil/endpoint.h>
+#include <glog/logging.h>
 
 #include <memory>
 
-#include "src/chunkserver/chunkserver.h"
+#include "src/chunkserver/braft_cli_service.h"
+#include "src/chunkserver/braft_cli_service2.h"
+#include "src/chunkserver/chunk_service.h"
+#include "src/chunkserver/chunkserver_helper.h"
 #include "src/chunkserver/chunkserver_metrics.h"
 #include "src/chunkserver/chunkserver_service.h"
 #include "src/chunkserver/copyset_service.h"
-#include "src/chunkserver/chunk_service.h"
-#include "src/chunkserver/braft_cli_service.h"
-#include "src/chunkserver/braft_cli_service2.h"
-#include "src/chunkserver/chunkserver_helper.h"
-#include "src/chunkserver/uri_paser.h"
-#include "src/chunkserver/raftsnapshot/curve_snapshot_attachment.h"
-#include "src/chunkserver/raftsnapshot/curve_file_service.h"
-#include "src/chunkserver/raftsnapshot/curve_snapshot_storage.h"
 #include "src/chunkserver/raftlog/curve_segment_log_storage.h"
+#include "src/chunkserver/raftsnapshot/curve_file_service.h"
+#include "src/chunkserver/raftsnapshot/curve_snapshot_attachment.h"
+#include "src/chunkserver/raftsnapshot/curve_snapshot_storage.h"
+#include "src/common/bytes_convert.h"
+#include "src/common/concurrent/task_thread_pool.h"
 #include "src/common/curve_version.h"
+#include "src/common/uri_parser.h"
+#include "src/common/log_util.h"
 
 using ::curve::fs::LocalFileSystem;
 using ::curve::fs::LocalFileSystemOption;
 using ::curve::fs::LocalFsFactory;
 using ::curve::fs::FileSystemType;
 using ::curve::chunkserver::concurrent::ConcurrentApplyModule;
+using ::curve::common::UriParser;
 
 DEFINE_string(conf, "ChunkServer.conf", "Path of configuration file");
 DEFINE_string(chunkServerIp, "127.0.0.1", "chunkserver ip");
@@ -57,12 +61,16 @@ DEFINE_string(chunkServerExternalIp, "127.0.0.1", "chunkserver external ip");
 DEFINE_int32(chunkServerPort, 8200, "chunkserver port");
 DEFINE_string(chunkServerStoreUri, "local://./0/", "chunkserver store uri");
 DEFINE_string(chunkServerMetaUri,
-    "local://./0/chunkserver.dat", "chunnkserver meata uri");
+    "local://./0/chunkserver.dat", "chunkserver meta uri");
 DEFINE_string(copySetUri, "local://./0/copysets", "copyset data uri");
 DEFINE_string(raftSnapshotUri, "curve://./0/copysets", "raft snapshot uri");
 DEFINE_string(raftLogUri, "curve://./0/copysets", "raft log uri");
 DEFINE_string(recycleUri, "local://./0/recycler" , "recycle uri");
 DEFINE_string(chunkFilePoolDir, "./0/", "chunk file pool location");
+DEFINE_int32(chunkFilePoolAllocatedPercent, 80,
+             "format percent for chunkfillpool.");
+DEFINE_uint32(chunkFormatThreadNum, 1,
+              "number of threads while file pool formatting");
 DEFINE_string(chunkFilePoolMetaPath,
     "./chunkfilepool.meta", "chunk file pool meta path");
 DEFINE_string(logPath, "./0/chunkserver.log-", "log file path");
@@ -73,6 +81,7 @@ DEFINE_bool(enableWalfilepool, true, "enable WAL filepool");
 DEFINE_string(walFilePoolDir, "./0/", "WAL filepool location");
 DEFINE_string(walFilePoolMetaPath, "./walfilepool.meta",
                                     "WAL filepool meta path");
+
 
 const char* kProtocalCurve = "curve";
 
@@ -97,6 +106,7 @@ int ChunkServer::Run(int argc, char** argv) {
     LoadConfigFromCmdline(&conf);
 
     // 初始化日志模块
+    curve::common::DisableLoggingToStdErr();
     google::InitGoogleLogging(argv[0]);
 
     // 打印参数
@@ -134,6 +144,7 @@ int ChunkServer::Run(int argc, char** argv) {
     InitChunkFilePoolOptions(&conf, &chunkFilePoolOptions);
     std::shared_ptr<FilePool> chunkfilePool =
             std::make_shared<FilePool>(fs);
+
     LOG_IF(FATAL, false == chunkfilePool->Initialize(chunkFilePoolOptions))
         << "Failed to init chunk file pool";
 
@@ -143,6 +154,7 @@ int ChunkServer::Run(int argc, char** argv) {
     std::string raftLogProtocol = UriParser::GetProtocolFromUri(raftLogUri);
     std::shared_ptr<FilePool> walFilePool = nullptr;
     bool useChunkFilePoolAsWalPool = true;
+    uint32_t useChunkFilePoolAsWalPoolReserve = 15;
     if (raftLogProtocol == kProtocalCurve) {
         LOG_IF(FATAL, !conf.GetBoolValue(
             "walfilepool.use_chunk_file_pool",
@@ -157,6 +169,9 @@ int ChunkServer::Run(int argc, char** argv) {
             LOG(INFO) << "initialize walpool success.";
         } else {
             walFilePool = chunkfilePool;
+            LOG_IF(FATAL, !conf.GetUInt32Value(
+            "walfilepool.use_chunk_file_pool_reserve",
+            &useChunkFilePoolAsWalPoolReserve));
             LOG(INFO) << "initialize to use chunkfilePool as walpool success.";
         }
     }
@@ -183,23 +198,36 @@ int ChunkServer::Run(int argc, char** argv) {
     // 初始化注册模块
     RegisterOptions registerOptions;
     InitRegisterOptions(&conf, &registerOptions);
+    registerOptions.useChunkFilePoolAsWalPoolReserve =
+            useChunkFilePoolAsWalPoolReserve;
+    registerOptions.useChunkFilePoolAsWalPool = useChunkFilePoolAsWalPool;
     registerOptions.fs = fs;
+    registerOptions.chunkFilepool = chunkfilePool;
+    registerOptions.blockSize = chunkfilePool->GetFilePoolOpt().blockSize;
+    registerOptions.chunkSize = chunkfilePool->GetFilePoolOpt().fileSize;
     Register registerMDS(registerOptions);
     ChunkServerMetadata metadata;
+    ChunkServerMetadata localMetadata;
     // 从本地获取meta
     std::string metaPath = UriParser::GetPathFromUri(
-        registerOptions.chunkserverMetaUri).c_str();
+        registerOptions.chunkserverMetaUri);
+
+    auto epochMap = std::make_shared<EpochMap>();
     if (fs->FileExists(metaPath)) {
         LOG_IF(FATAL, GetChunkServerMetaFromLocal(
                             registerOptions.chunserverStoreUri,
                             registerOptions.chunkserverMetaUri,
-                            registerOptions.fs, &metadata) != 0)
+                            registerOptions.fs, &localMetadata) != 0)
+            << "Failed to GetChunkServerMetaFromLocal.";
+        LOG_IF(FATAL, registerMDS.RegisterToMDS(
+            &localMetadata, &metadata, epochMap) != 0)
             << "Failed to register to MDS.";
     } else {
         // 如果本地获取不到，向mds注册
         LOG(INFO) << "meta file "
                   << metaPath << " do not exist, register to mds";
-        LOG_IF(FATAL, registerMDS.RegisterToMDS(&metadata) != 0)
+        LOG_IF(FATAL, registerMDS.RegisterToMDS(
+            nullptr, &metadata, epochMap) != 0)
             << "Failed to register to MDS.";
     }
 
@@ -225,6 +253,13 @@ int ChunkServer::Run(int argc, char** argv) {
         FilePoolOptions poolOpt = walFilePool->GetFilePoolOpt();
         uint32_t maxWalSegmentSize = poolOpt.fileSize + poolOpt.metaPageSize;
         copysetNodeOptions.maxWalSegmentSize = maxWalSegmentSize;
+
+        if (poolOpt.getFileFromPool) {
+            // overwrite from file pool
+            copysetNodeOptions.maxChunkSize = poolOpt.fileSize;
+            copysetNodeOptions.metaPageSize = poolOpt.metaPageSize;
+            copysetNodeOptions.blockSize = poolOpt.blockSize;
+        }
     }
 
     // install snapshot的带宽限制
@@ -260,13 +295,22 @@ int ChunkServer::Run(int argc, char** argv) {
     LOG_IF(FATAL, copysetNodeManager_->Init(copysetNodeOptions) != 0)
         << "Failed to initialize CopysetNodeManager.";
 
+    // init scan model
+    ScanManagerOptions scanOpts;
+    InitScanOptions(&conf, &scanOpts);
+    scanOpts.copysetNodeManager = copysetNodeManager_;
+    LOG_IF(FATAL, scanManager_.Init(scanOpts) != 0)
+        << "Failed to init scan manager.";
+
     // 心跳模块初始化
     HeartbeatOptions heartbeatOptions;
     InitHeartbeatOptions(&conf, &heartbeatOptions);
     heartbeatOptions.copysetNodeManager = copysetNodeManager_;
     heartbeatOptions.fs = fs;
+    heartbeatOptions.chunkFilePool = chunkfilePool;
     heartbeatOptions.chunkserverId = metadata.id();
     heartbeatOptions.chunkserverToken = metadata.token();
+    heartbeatOptions.scanManager = &scanManager_;
     LOG_IF(FATAL, heartbeat_.Init(heartbeatOptions) != 0)
         << "Failed to init Heartbeat manager.";
 
@@ -294,7 +338,7 @@ int ChunkServer::Run(int argc, char** argv) {
     // inflight throttle
     int maxInflight;
     LOG_IF(FATAL,
-           !conf.GetIntValue("copyset.max_inflight_requests",
+           !conf.GetIntValue("chunkserver.max_inflight_requests",
                              &maxInflight));
     std::shared_ptr<InflightThrottle> inflightThrottle
         = std::make_shared<InflightThrottle>(maxInflight);
@@ -305,7 +349,8 @@ int ChunkServer::Run(int argc, char** argv) {
     chunkServiceOptions.copysetNodeManager = copysetNodeManager_;
     chunkServiceOptions.cloneManager = &cloneManager_;
     chunkServiceOptions.inflightThrottle = inflightThrottle;
-    ChunkServiceImpl chunkService(chunkServiceOptions);
+
+    ChunkServiceImpl chunkService(chunkServiceOptions, epochMap);
     ret = server.AddService(&chunkService,
                         brpc::SERVER_DOESNT_OWN_SERVICE);
     CHECK(0 == ret) << "Fail to add ChunkService";
@@ -339,6 +384,12 @@ int ChunkServer::Run(int argc, char** argv) {
     ret = server.AddService(&chunkserverService,
         brpc::SERVER_DOESNT_OWN_SERVICE);
     CHECK(0 == ret) << "Fail to add ChunkServerService";
+
+    // scan copyset service
+    ScanServiceImpl scanCopysetService(&scanManager_);
+    ret = server.AddService(&scanCopysetService,
+        brpc::SERVER_DOESNT_OWN_SERVICE);
+    CHECK(0 == ret) << "Fail to add ScanCopysetService";
 
     // 启动rpc service
     LOG(INFO) << "Internal server is going to serve on: "
@@ -390,19 +441,28 @@ int ChunkServer::Run(int argc, char** argv) {
         << "Failed to start heartbeat manager.";
     LOG_IF(FATAL, copysetNodeManager_->Run() != 0)
         << "Failed to start CopysetNodeManager.";
+    LOG_IF(FATAL, scanManager_.Run() != 0)
+        << "Failed to start scan manager.";
+    LOG_IF(FATAL, !chunkfilePool->StartCleaning())
+        << "Failed to start file pool clean worker.";
 
     // =======================等待进程退出==================================//
     while (!brpc::IsAskedToQuit()) {
         bthread_usleep(1000000L);
     }
+    // scanmanager stop maybe need a little while, so stop it first before stop service  NOLINT
+    LOG(INFO) << "ChunkServer is going to quit.";
+    LOG_IF(ERROR, scanManager_.Fini() != 0)
+        << "Failed to shutdown scan manager.";
+
     if (registerOptions.enableExternalServer) {
         externalServer.Stop(0);
         externalServer.Join();
     }
+
     server.Stop(0);
     server.Join();
 
-    LOG(INFO) << "ChunkServer is going to quit.";
     LOG_IF(ERROR, heartbeat_.Fini() != 0)
         << "Failed to shutdown heartbeat manager.";
     LOG_IF(ERROR, copysetNodeManager_->Fini() != 0)
@@ -413,6 +473,8 @@ int ChunkServer::Run(int argc, char** argv) {
         << "Failed to shutdown clone copyer.";
     LOG_IF(ERROR, trash_->Fini() != 0)
         << "Failed to shutdown trash.";
+    LOG_IF(ERROR, !chunkfilePool->StopCleaning())
+        << "Failed to shutdown file pool clean worker.";
     concurrentapply.Stop();
 
     google::ShutdownGoogleLogging();
@@ -423,14 +485,19 @@ void ChunkServer::Stop() {
     brpc::AskToQuit();
 }
 
-
-
 void ChunkServer::InitChunkFilePoolOptions(
     common::Configuration *conf, FilePoolOptions *chunkFilePoolOptions) {
     LOG_IF(FATAL, !conf->GetUInt32Value("global.chunk_size",
         &chunkFilePoolOptions->fileSize));
+
     LOG_IF(FATAL, !conf->GetUInt32Value("global.meta_page_size",
-        &chunkFilePoolOptions->metaPageSize));
+                                        &chunkFilePoolOptions->metaPageSize))
+        << "Not found `global.meta_page_size` in config file";
+
+    LOG_IF(FATAL, !conf->GetUInt32Value("global.block_size",
+                                        &chunkFilePoolOptions->blockSize))
+        << "Not found `global.block_size` in config file";
+
     LOG_IF(FATAL, !conf->GetUInt32Value("chunkfilepool.cpmeta_file_size",
         &chunkFilePoolOptions->metaFileSize));
     LOG_IF(FATAL, !conf->GetBoolValue(
@@ -450,6 +517,63 @@ void ChunkServer::InitChunkFilePoolOptions(
             "chunkfilepool.meta_path", &metaUri));
         ::memcpy(
             chunkFilePoolOptions->metaPath, metaUri.c_str(), metaUri.size());
+
+        std::string chunkFilePoolUri;
+        LOG_IF(FATAL, !conf->GetStringValue("chunkfilepool.chunk_file_pool_dir",
+                                            &chunkFilePoolUri));
+
+        ::memcpy(chunkFilePoolOptions->filePoolDir, chunkFilePoolUri.c_str(),
+                 chunkFilePoolUri.size());
+        std::string pool_size;
+        LOG_IF(FATAL, !conf->GetStringValue(
+                          "chunkfilepool.chunk_file_pool_size", &pool_size));
+        LOG_IF(FATAL, !curve::common::ToNumbericByte(
+                          pool_size, &chunkFilePoolOptions->filePoolSize));
+        LOG_IF(FATAL,
+               !conf->GetBoolValue("chunkfilepool.allocated_by_percent",
+                                   &chunkFilePoolOptions->allocatedByPercent));
+        LOG_IF(FATAL,
+               !conf->GetUInt32Value("chunkfilepool.allocate_percent",
+                                     &chunkFilePoolOptions->allocatedPercent));
+        LOG_IF(FATAL, !conf->GetUInt32Value(
+                          "chunkfilepool.chunk_file_pool_format_thread_num",
+                          &chunkFilePoolOptions->formatThreadNum));
+        LOG_IF(FATAL, !conf->GetBoolValue("chunkfilepool.clean.enable",
+            &chunkFilePoolOptions->needClean));
+        LOG_IF(FATAL,
+               !conf->GetUInt32Value("chunkfilepool.clean.bytes_per_write",
+                                     &chunkFilePoolOptions->bytesPerWrite));
+        LOG_IF(FATAL, !conf->GetUInt32Value("chunkfilepool.clean.throttle_iops",
+            &chunkFilePoolOptions->iops4clean));
+
+        std::string copysetUri;
+        LOG_IF(FATAL,
+               !conf->GetStringValue("copyset.raft_snapshot_uri", &copysetUri));
+        curve::common::UriParser::ParseUri(copysetUri,
+                                           &chunkFilePoolOptions->copysetDir);
+
+        std::string recycleUri;
+        LOG_IF(FATAL,
+               !conf->GetStringValue("copyset.recycler_uri", &recycleUri));
+        curve::common::UriParser::ParseUri(recycleUri,
+                                           &chunkFilePoolOptions->recycleDir);
+
+        bool useChunkFilePoolAsWalPool;
+        LOG_IF(FATAL, !conf->GetBoolValue("walfilepool.use_chunk_file_pool",
+                                          &useChunkFilePoolAsWalPool));
+
+        chunkFilePoolOptions->isAllocated = [=](const std::string& filename) {
+            return Trash::IsChunkOrSnapShotFile(filename) ||
+                   (useChunkFilePoolAsWalPool && Trash::IsWALFile(filename));
+        };
+
+        if (0 == chunkFilePoolOptions->bytesPerWrite
+            || chunkFilePoolOptions->bytesPerWrite > 1 * 1024 * 1024
+            || 0 != chunkFilePoolOptions->bytesPerWrite % 4096) {
+            LOG(FATAL) << "The bytesPerWrite must be in [1, 1048576] "
+                       << "and should be aligned to 4K, "
+                       << "but now is: " << chunkFilePoolOptions->bytesPerWrite;
+        }
     }
 }
 
@@ -488,6 +612,36 @@ void ChunkServer::InitWalFilePoolOptions(
         std::string metaUri;
         LOG_IF(FATAL, !conf->GetStringValue(
             "walfilepool.meta_path", &metaUri));
+
+        std::string pool_size;
+        LOG_IF(FATAL, !conf->GetStringValue("walfilepool.chunk_file_pool_size",
+                                            &pool_size));
+        LOG_IF(FATAL, !curve::common::ToNumbericByte(
+                          pool_size, &walPoolOptions->filePoolSize));
+        LOG_IF(FATAL, !conf->GetUInt64Value("walfilepool.wal_file_pool_size",
+                                            &walPoolOptions->filePoolSize));
+        LOG_IF(FATAL, !conf->GetBoolValue("walfilepool.allocated_by_percent",
+                                          &walPoolOptions->allocatedByPercent));
+        LOG_IF(FATAL, !conf->GetUInt32Value("walfilepool.allocated_percent",
+                                            &walPoolOptions->allocatedPercent));
+        LOG_IF(FATAL, !conf->GetUInt32Value("walfilepool.thread_num",
+                                            &walPoolOptions->formatThreadNum));
+
+        std::string copysetUri;
+        LOG_IF(FATAL,
+               !conf->GetStringValue("copyset.raft_log_uri", &copysetUri));
+        curve::common::UriParser::ParseUri(copysetUri,
+                                           &walPoolOptions->copysetDir);
+
+        std::string recycleUri;
+        LOG_IF(FATAL,
+               !conf->GetStringValue("copyset.recycler_uri", &recycleUri));
+        curve::common::UriParser::ParseUri(recycleUri,
+                                           &walPoolOptions->recycleDir);
+
+        walPoolOptions->isAllocated = [](const string& filename) {
+            return Trash::IsWALFile(filename);
+        };
         ::memcpy(
             walPoolOptions->metaPath, metaUri.c_str(), metaUri.size());
     }
@@ -507,6 +661,11 @@ void ChunkServer::InitCopysetNodeOptions(
         &copysetNodeOptions->electionTimeoutMs));
     LOG_IF(FATAL, !conf->GetIntValue("copyset.snapshot_interval_s",
         &copysetNodeOptions->snapshotIntervalS));
+    bool ret = conf->GetBoolValue("copyset.enable_lease_read",
+        &copysetNodeOptions->enbaleLeaseRead);
+    LOG_IF(WARNING, ret == false)
+        << "config no copyset.enable_lease_read info, using default value "
+        << copysetNodeOptions->enbaleLeaseRead;
     LOG_IF(FATAL, !conf->GetIntValue("copyset.catchup_margin",
         &copysetNodeOptions->catchupMargin));
     LOG_IF(FATAL, !conf->GetStringValue("copyset.chunk_data_uri",
@@ -521,6 +680,10 @@ void ChunkServer::InitCopysetNodeOptions(
         &copysetNodeOptions->recyclerUri));
     LOG_IF(FATAL, !conf->GetUInt32Value("global.chunk_size",
         &copysetNodeOptions->maxChunkSize));
+    LOG_IF(FATAL, !conf->GetUInt32Value("global.meta_page_size",
+        &copysetNodeOptions->metaPageSize));
+    LOG_IF(FATAL, !conf->GetUInt32Value("global.block_size",
+        &copysetNodeOptions->blockSize));
     LOG_IF(FATAL, !conf->GetUInt32Value("global.location_limit",
         &copysetNodeOptions->locationLimit));
     LOG_IF(FATAL, !conf->GetUInt32Value("copyset.load_concurrency",
@@ -531,6 +694,22 @@ void ChunkServer::InitCopysetNodeOptions(
         &copysetNodeOptions->finishLoadMargin));
     LOG_IF(FATAL, !conf->GetUInt32Value("copyset.check_loadmargin_interval_ms",
         &copysetNodeOptions->checkLoadMarginIntervalMs));
+    LOG_IF(FATAL, !conf->GetUInt32Value("copyset.sync_concurrency",
+        &copysetNodeOptions->syncConcurrency));
+
+    LOG_IF(FATAL, !conf->GetBoolValue(
+        "copyset.enable_odsync_when_open_chunkfile",
+        &copysetNodeOptions->enableOdsyncWhenOpenChunkFile));
+    if (!copysetNodeOptions->enableOdsyncWhenOpenChunkFile) {
+        LOG_IF(FATAL, !conf->GetUInt64Value("copyset.sync_chunk_limits",
+            &copysetNodeOptions->syncChunkLimit));
+        LOG_IF(FATAL, !conf->GetUInt64Value("copyset.sync_threshold",
+            &copysetNodeOptions->syncThreshold));
+        LOG_IF(FATAL, !conf->GetUInt32Value("copyset.check_syncing_interval_ms",
+            &copysetNodeOptions->checkSyncingIntervalMs));
+        LOG_IF(FATAL, !conf->GetUInt32Value("copyset.sync_trigger_seconds",
+                &copysetNodeOptions->syncTriggerSeconds));
+    }
 }
 
 void ChunkServer::InitCopyerOptions(
@@ -549,6 +728,8 @@ void ChunkServer::InitCopyerOptions(
         &disableCurveClient));
     LOG_IF(FATAL, !conf->GetBoolValue("clone.disable_s3_adapter",
         &disableS3Adapter));
+    LOG_IF(FATAL, !conf->GetUInt64Value("curve.curve_file_timeout_s",
+        &copyerOptions->curveFileTimeoutSec));
 
     if (disableCurveClient) {
         copyerOptions->curveClient = nullptr;
@@ -569,6 +750,22 @@ void ChunkServer::InitCloneOptions(
         &cloneOptions->threadNum));
     LOG_IF(FATAL, !conf->GetUInt32Value("clone.queue_depth",
         &cloneOptions->queueCapacity));
+}
+
+void ChunkServer::InitScanOptions(
+    common::Configuration *conf, ScanManagerOptions *scanOptions) {
+    LOG_IF(FATAL, !conf->GetUInt32Value("copyset.scan_interval_sec",
+        &scanOptions->intervalSec));
+    LOG_IF(FATAL, !conf->GetUInt64Value("copyset.scan_size_byte",
+        &scanOptions->scanSize));
+    LOG_IF(FATAL, !conf->GetUInt32Value("global.meta_page_size",
+        &scanOptions->chunkMetaPageSize));
+    LOG_IF(FATAL, !conf->GetUInt64Value("copyset.scan_rpc_timeout_ms",
+        &scanOptions->timeoutMs));
+    LOG_IF(FATAL, !conf->GetUInt32Value("copyset.scan_rpc_retry_times",
+        &scanOptions->retry));
+    LOG_IF(FATAL, !conf->GetUInt64Value("copyset.scan_rpc_retry_interval_us",
+        &scanOptions->retryIntervalUs));
 }
 
 void ChunkServer::InitHeartbeatOptions(
@@ -713,6 +910,16 @@ void ChunkServer::LoadConfigFromCmdline(common::Configuration *conf) {
         << "chunkFilePoolDir must be set when run chunkserver in command.";
     }
 
+    if (GetCommandLineFlagInfo("chunkFilePoolAllocatedPercent", &info)) {
+        conf->SetUInt32Value("chunkfilepool.allocate_percent",
+                             FLAGS_chunkFilePoolAllocatedPercent);
+    }
+
+    if (GetCommandLineFlagInfo("chunkFormatThreadNum", &info)) {
+        conf->SetUInt64Value("chunkfilepool.chunk_file_pool_format_thread_num",
+                             FLAGS_chunkFormatThreadNum);
+    }
+
     if (GetCommandLineFlagInfo("chunkFilePoolMetaPath", &info) &&
         !info.is_default) {
         conf->SetStringValue(
@@ -816,7 +1023,7 @@ int ChunkServer::ReadChunkServerMeta(const std::shared_ptr<LocalFileSystem> &fs,
     }
 
     #define METAFILE_MAX_SIZE  4096
-    uint32_t size;
+    int size;
     char json[METAFILE_MAX_SIZE] = {0};
 
     size = fs->Read(fd, json, 0, METAFILE_MAX_SIZE);

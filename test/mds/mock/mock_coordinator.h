@@ -30,6 +30,10 @@
 
 namespace curve {
 namespace mds {
+using ::curve::mds::topology::ChunkServerIdType;
+using ::curve::mds::topology::PoolIdType;
+using ::curve::mds::topology::CopySetKey;
+
 class MockCoordinator : public ::curve::mds::schedule::Coordinator {
  public:
     MockCoordinator() {}
@@ -47,6 +51,9 @@ class MockCoordinator : public ::curve::mds::schedule::Coordinator {
     MOCK_METHOD2(QueryChunkServerRecoverStatus,
         int(const std::vector<ChunkServerIdType> &,
             std::map<ChunkServerIdType, bool> *));
+
+    MOCK_METHOD2(SetLogicalPoolScanState,
+                 int(PoolIdType lpid, bool scanEnable));
 };
 }  // namespace mds
 }  // namespace curve

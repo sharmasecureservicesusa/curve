@@ -52,13 +52,13 @@ struct GetLeaderRpcOption {
 struct GetLeaderInfo {
     LogicPoolID logicPoolId;
     CopysetID   copysetId;
-    std::vector<CopysetPeerInfo> copysetPeerInfo;
+    std::vector<CopysetPeerInfo<ChunkServerID>> copysetPeerInfo;
     int16_t     currentLeaderIndex;
     GetLeaderRpcOption rpcOption;
 
     GetLeaderInfo(const LogicPoolID& logicPoolId,
                   const CopysetID& copysetId,
-                  const std::vector<CopysetPeerInfo>& copysetPeerInfo,
+                  const std::vector<CopysetPeerInfo<ChunkServerID>>& copysetPeerInfo, //NOLINT
                   int16_t currentLeaderIndex,
                   const GetLeaderRpcOption& rpcOption = GetLeaderRpcOption())
       : logicPoolId(logicPoolId),
@@ -90,12 +90,13 @@ struct GetLeaderClosure : public google::protobuf::Closure {
 class ServiceHelper {
  public:
     /**
-     * proto格式的FInfo转换为本地格式的FInfo
-     * @param: finfo为proto格式的文件信息
-     * @param: fi为本地格式的文件信息
+     * transfer FileInfo to FInfo_t and FileEpoch_t
+     * @param: finfo  file info of FileInfo type
+     * @param: fi File  info of FInfo_t type
+     * @param: fEpoch  file Epoch info
      */
     static void ProtoFileInfo2Local(const curve::mds::FileInfo& finfo,
-                                    FInfo_t* fi);
+                                    FInfo_t* fi, FileEpoch_t* fEpoch);
 
     static void ProtoCloneSourceInfo2Local(
         const curve::mds::OpenFileResponse& openFileResponse,
@@ -110,7 +111,7 @@ class ServiceHelper {
      * @return: 成功返回0，否则返回-1
      */
     static int GetLeader(const GetLeaderInfo& getLeaderInfo,
-                         ChunkServerAddr *leaderAddr,
+                         PeerAddr *leaderAddr,
                          ChunkServerID* leaderId = nullptr,
                          FileMetric* fileMetric = nullptr);
     /**

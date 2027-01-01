@@ -23,7 +23,6 @@
 #include <glog/logging.h>
 
 #include <algorithm>
-#include <vector>
 #include "src/chunkserver/concurrent_apply/concurrent_apply.h"
 #include "src/common/concurrent/count_down_event.h"
 
@@ -44,8 +43,8 @@ bool ConcurrentApplyModule::Init(const ConcurrentApplyOption &opt) {
 
     start_ = true;
     cond_.Reset(opt.rconcurrentsize + opt.wconcurrentsize);
-    InitThreadPool(ThreadPoolType::READ, rconcurrentsize_, rqueuedepth_);
-    InitThreadPool(ThreadPoolType::WRITE, wconcurrentsize_, wqueuedepth_);
+    InitThreadPool(ApplyTaskType::READ, rconcurrentsize_, rqueuedepth_);
+    InitThreadPool(ApplyTaskType::WRITE, wconcurrentsize_, wqueuedepth_);
 
     if (!cond_.WaitFor(5000)) {
         LOG(ERROR) << "init concurrent module's threads fail";
@@ -78,46 +77,46 @@ bool ConcurrentApplyModule::checkOptAndInit(
 
 
 void ConcurrentApplyModule::InitThreadPool(
-    ThreadPoolType type, int concorrent, int depth) {
-    for (int i = 0; i < concorrent; i++) {
-        auto asyncth = new (std::nothrow) taskthread(depth);
+    ApplyTaskType type, int concurrent, int depth) {
+    for (int i = 0; i < concurrent; i++) {
+        auto asyncth = new (std::nothrow) TaskThread(depth);
         CHECK(asyncth != nullptr) << "allocate failed!";
 
         switch (type) {
-        case ThreadPoolType::READ:
+        case ApplyTaskType::READ:
             rapplyMap_.insert(std::make_pair(i, asyncth));
             break;
 
-        case ThreadPoolType::WRITE:
+        case ApplyTaskType::WRITE:
             wapplyMap_.insert(std::make_pair(i, asyncth));
             break;
         }
     }
 
-    for (int i = 0; i < concorrent; i++) {
+    for (int i = 0; i < concurrent; i++) {
         switch (type) {
-        case ThreadPoolType::READ:
-            rapplyMap_[i]->th = std::move(
-                std::thread(&ConcurrentApplyModule::Run, this, type, i));
+        case ApplyTaskType::READ:
+            rapplyMap_[i]->th =
+                    std::thread(&ConcurrentApplyModule::Run, this, type, i);
             break;
 
-        case ThreadPoolType::WRITE:
+        case ApplyTaskType::WRITE:
             wapplyMap_[i]->th =
-                std::thread(&ConcurrentApplyModule::Run, this, type, i);
+                    std::thread(&ConcurrentApplyModule::Run, this, type, i);
             break;
         }
     }
 }
 
-void ConcurrentApplyModule::Run(ThreadPoolType type, int index) {
+void ConcurrentApplyModule::Run(ApplyTaskType type, int index) {
     cond_.Signal();
     while (start_) {
         switch (type) {
-        case ThreadPoolType::READ:
+        case ApplyTaskType::READ:
             rapplyMap_[index]->tq.Pop()();
             break;
 
-        case ThreadPoolType::WRITE:
+        case ApplyTaskType::WRITE:
             wapplyMap_[index]->tq.Pop()();
             break;
         }
@@ -125,8 +124,11 @@ void ConcurrentApplyModule::Run(ThreadPoolType type, int index) {
 }
 
 void ConcurrentApplyModule::Stop() {
+    if (!start_.exchange(false)) {
+        return;
+    }
+
     LOG(INFO) << "stop ConcurrentApplyModule...";
-    start_ = false;
     auto wakeup = []() {};
     for (auto iter : rapplyMap_) {
         iter.second->tq.Push(wakeup);
@@ -146,10 +148,12 @@ void ConcurrentApplyModule::Stop() {
 }
 
 void ConcurrentApplyModule::Flush() {
+    if (!start_.load(std::memory_order_relaxed)) {
+        return;
+    }
+
     CountDownEvent event(wconcurrentsize_);
-    auto flushtask = [&event]() {
-        event.Signal();
-    };
+    auto flushtask = [&event]() { event.Signal(); };
 
     for (int i = 0; i < wconcurrentsize_; i++) {
         wapplyMap_[i]->tq.Push(flushtask);
@@ -158,15 +162,25 @@ void ConcurrentApplyModule::Flush() {
     event.Wait();
 }
 
-ThreadPoolType ConcurrentApplyModule::Schedule(CHUNK_OP_TYPE optype) {
-    switch (optype) {
-    case CHUNK_OP_READ:
-    case CHUNK_OP_RECOVER:
-        return ThreadPoolType::READ;
-    default:
-        return ThreadPoolType::WRITE;
+void ConcurrentApplyModule::FlushAll() {
+    if (!start_.load(std::memory_order_relaxed)) {
+        return;
     }
+
+    CountDownEvent event(wconcurrentsize_ + rconcurrentsize_);
+    auto flushtask = [&event]() { event.Signal(); };
+
+    for (int i = 0; i < wconcurrentsize_; i++) {
+        wapplyMap_[i]->tq.Push(flushtask);
+    }
+
+    for (int i = 0; i < rconcurrentsize_; i++) {
+        rapplyMap_[i]->tq.Push(flushtask);
+    }
+
+    event.Wait();
 }
+
 }   // namespace concurrent
 }   // namespace chunkserver
 }   // namespace curve

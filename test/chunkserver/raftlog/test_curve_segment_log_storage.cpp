@@ -63,11 +63,12 @@ class CurveSegmentLogStorageTest : public testing::Test {
 
         auto recycleFile = [this](const std::string& chunkpath)->int {
             std::string cmd = "rm -rf " + chunkpath;
-            execShell(cmd);
+            auto output = execShell(cmd);
+            return "" != output ? std::stoi(output) : 0;
         };
         EXPECT_CALL(*file_pool, GetFilePoolOpt())
             .WillRepeatedly(Return(fp_option));
-        EXPECT_CALL(*file_pool, GetFile(_, _))
+        EXPECT_CALL(*file_pool, GetFileImpl(_, _))
             .WillRepeatedly(Return(0));
         EXPECT_CALL(*file_pool, RecycleFile(_))
             .WillRepeatedly(Invoke(recycleFile));
@@ -78,6 +79,7 @@ class CurveSegmentLogStorageTest : public testing::Test {
     }
     void append_entries(std::shared_ptr<braft::LogStorage> storage,
                         int m, int n) {
+        braft::IOMetric metric;
         for (int i = 0; i < m; i++) {
             std::vector<braft::LogEntry*> entries;
             for (int j = 0; j < n; j++) {
@@ -94,7 +96,7 @@ class CurveSegmentLogStorageTest : public testing::Test {
                 entries.push_back(entry);
             }
 
-            ASSERT_EQ(n, storage->append_entries(entries));
+            ASSERT_EQ(n, storage->append_entries(entries, &metric));
         }
     }
     void read_entries(std::shared_ptr<CurveSegmentLogStorage> storage,
@@ -153,13 +155,13 @@ TEST_F(CurveSegmentLogStorageTest, basic_test) {
 
     // append entry
     std::string path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 1);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 1L);
     ASSERT_EQ(0,  prepare_segment(path));
     path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 2049);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 2049L);
     ASSERT_EQ(0,  prepare_segment(path));
     path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 4097);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 4097L);
     ASSERT_EQ(0,  prepare_segment(path));
     append_entries(storage, 1000, 5);
 
@@ -198,7 +200,7 @@ TEST_F(CurveSegmentLogStorageTest, basic_test) {
 
     // append
     path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 6145);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 6145L);
     ASSERT_EQ(0,  prepare_segment(path));
     for (int i = 5001; i <= 7000; i++) {
         int64_t index = i;
@@ -271,10 +273,10 @@ TEST_F(CurveSegmentLogStorageTest, append_close_load_append) {
 
     // append entry
     std::string path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 1);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 1L);
     ASSERT_EQ(0,  prepare_segment(path));
     path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 2049);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 2049L);
     ASSERT_EQ(0,  prepare_segment(path));
     append_entries(storage, 600, 5);
     ASSERT_EQ(countWalSegmentFile(), storage->GetStatus().walSegmentFileCount);
@@ -291,8 +293,9 @@ TEST_F(CurveSegmentLogStorageTest, append_close_load_append) {
 
     // append entry
     path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 4097);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 4097L);
     ASSERT_EQ(0,  prepare_segment(path));
+    braft::IOMetric metric;
     for (int i = 600; i < 1000; i++) {
         std::vector<braft::LogEntry*> entries;
         for (int j = 0; j < 5; j++) {
@@ -309,7 +312,7 @@ TEST_F(CurveSegmentLogStorageTest, append_close_load_append) {
             entries.push_back(entry);
         }
 
-        ASSERT_EQ(5, storage->append_entries(entries));
+        ASSERT_EQ(5, storage->append_entries(entries, &metric));
     }
 
     // check and read
@@ -346,7 +349,7 @@ TEST_F(CurveSegmentLogStorageTest, data_lost) {
 
     // append entry
     std::string path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 1);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 1L);
     ASSERT_EQ(0,  prepare_segment(path));
     append_entries(storage, 100, 5);
     ASSERT_EQ(countWalSegmentFile(), storage->GetStatus().walSegmentFileCount);
@@ -390,8 +393,9 @@ TEST_F(CurveSegmentLogStorageTest, compatibility) {
 
     // append entry
     std::string path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 3001);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 3001L);
     ASSERT_EQ(0,  prepare_segment(path));
+    braft::IOMetric metric;
     for (int i = 600; i < 1000; i++) {
         std::vector<braft::LogEntry*> entries;
         for (int j = 0; j < 5; j++) {
@@ -408,7 +412,7 @@ TEST_F(CurveSegmentLogStorageTest, compatibility) {
             entries.push_back(entry);
         }
 
-        ASSERT_EQ(5, storage2->append_entries(entries));
+        ASSERT_EQ(5, storage2->append_entries(entries, &metric));
     }
     // check and read
     ASSERT_EQ(storage2->first_log_index(), 1);
@@ -447,13 +451,13 @@ TEST_F(CurveSegmentLogStorageTest, basic_test_without_direct) {
 
     // append entry
     std::string path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 1);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 1L);
     ASSERT_EQ(0,  prepare_segment(path));
     path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 2049);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 2049L);
     ASSERT_EQ(0,  prepare_segment(path));
     path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 4097);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 4097L);
     ASSERT_EQ(0,  prepare_segment(path));
     append_entries(storage, 1000, 5);
 
@@ -492,7 +496,7 @@ TEST_F(CurveSegmentLogStorageTest, basic_test_without_direct) {
 
     // append
     path = kRaftLogDataDir;
-    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 6145);
+    butil::string_appendf(&path, "/" CURVE_SEGMENT_OPEN_PATTERN, 6145L);
     ASSERT_EQ(0,  prepare_segment(path));
     for (int i = 5001; i <= 7000; i++) {
         int64_t index = i;

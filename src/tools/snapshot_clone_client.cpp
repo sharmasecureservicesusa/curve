@@ -29,8 +29,8 @@ int SnapshotCloneClient::Init(const std::string& serverAddr,
                               const std::string& dummyPort) {
     curve::common::SplitString(serverAddr, ",", &serverAddrVec_);
     if (serverAddrVec_.empty()) {
-        std::cout << "Split snapshot clone server address fail!" << std::endl;
-        return -1;
+        // no snapshot clone server
+        return 1;
     }
 
     int res = InitDummyServerMap(dummyPort);
@@ -76,7 +76,7 @@ int SnapshotCloneClient::InitDummyServerMap(const std::string& dummyPort) {
 
 std::vector<std::string> SnapshotCloneClient::GetActiveAddrs() {
     std::vector<std::string> activeAddrs;
-    for (const auto item : dummyServerMap_) {
+    for (const auto &item : dummyServerMap_) {
         // 获取status来判断正在服务的地址
         std::string status;
         MetricRet ret = metricClient_->GetMetric(item.second,
@@ -104,8 +104,7 @@ std::vector<std::string> SnapshotCloneClient::GetActiveAddrs() {
 void SnapshotCloneClient::GetOnlineStatus(
                                 std::map<std::string, bool>* onlineStatus) {
     onlineStatus->clear();
-    int result = 0;
-    for (const auto item : dummyServerMap_) {
+    for (const auto &item : dummyServerMap_) {
         std::string listenAddr;
         int res = GetListenAddrFromDummyPort(item.second, &listenAddr);
         // 如果获取到的监听地址与记录的mds地址不一致，也认为不在线

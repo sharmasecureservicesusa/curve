@@ -42,8 +42,21 @@ void CurveClient::UnInit() {
     return fileClient_->UnInit();
 }
 
+int CurveClient::IncreaseEpoch(const std::string& filename) {
+    curve::client::UserInfo userInfo;
+    std::string realFileName;
+    bool ret = curve::client::ServiceHelper::GetUserInfoFromFilename(
+        filename, &realFileName, &userInfo.owner);
+
+    if (!ret) {
+        LOG(ERROR) << "Get User Info from filename failed!";
+        return -LIBCURVE_ERROR::FAILED;
+    }
+    return fileClient_->IncreaseEpoch(realFileName, userInfo);
+}
+
 int CurveClient::Open(const std::string& filename,
-                      std::string* sessionId) {
+                      const OpenFlags& openflags) {
     curve::client::UserInfo userInfo;
     std::string realFileName;
     bool ret = curve::client::ServiceHelper::GetUserInfoFromFilename(
@@ -54,24 +67,12 @@ int CurveClient::Open(const std::string& filename,
         return -LIBCURVE_ERROR::FAILED;
     }
 
-    return fileClient_->Open(realFileName, userInfo, sessionId);
+    return fileClient_->Open(realFileName, userInfo, openflags);
 }
 
 int CurveClient::ReOpen(const std::string& filename,
-                        const std::string& sessionId,
-                        std::string* newSessionId) {
-    curve::client::UserInfo userInfo;
-    std::string realFileName;
-    bool ret = curve::client::ServiceHelper::GetUserInfoFromFilename(
-        filename, &realFileName, &userInfo.owner);
-
-    if (!ret) {
-        LOG(ERROR) << "Get User Info from filename failed!";
-        return -LIBCURVE_ERROR::FAILED;
-    }
-
-    return fileClient_->ReOpen(realFileName, sessionId,
-                               userInfo, newSessionId);
+                        const OpenFlags& openflags) {
+    return Open(filename, openflags);
 }
 
 int CurveClient::Close(int fd) {
@@ -93,20 +94,8 @@ int CurveClient::Extend(const std::string& filename,
     return fileClient_->Extend(realFileName, userInfo, newsize);
 }
 
-int64_t CurveClient::StatFile(const std::string& filename) {
-    FileStatInfo fileStatInfo;
-    curve::client::UserInfo userInfo;
-    std::string realFileName;
-    bool ret = curve::client::ServiceHelper::GetUserInfoFromFilename(
-        filename, &realFileName, &userInfo.owner);
-
-    if (!ret) {
-        LOG(ERROR) << "Get User Info from filename failed!";
-        return -LIBCURVE_ERROR::FAILED;
-    }
-
-    int rc = fileClient_->StatFile(realFileName, userInfo, &fileStatInfo);
-    return rc == LIBCURVE_ERROR::OK ? fileStatInfo.length : rc;
+int64_t CurveClient::StatFile(int fd, FileStatInfo* statInfo) {
+    return fileClient_->StatFile(fd, statInfo);
 }
 
 int CurveClient::AioRead(int fd, CurveAioContext* aioctx,
@@ -117,6 +106,10 @@ int CurveClient::AioRead(int fd, CurveAioContext* aioctx,
 int CurveClient::AioWrite(int fd, CurveAioContext* aioctx,
                           UserDataType dataType) {
     return fileClient_->AioWrite(fd, aioctx, dataType);
+}
+
+int CurveClient::AioDiscard(int fd, CurveAioContext* aioctx) {
+    return fileClient_->AioDiscard(fd, aioctx);
 }
 
 void CurveClient::SetFileClient(FileClient* client) {
